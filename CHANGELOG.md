@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.5.7 - 2026-12-17
+
+- Add bounded, singleton-validated cluster-scoped APIs (`ClusterScope`,
+  `ErrIncompleteCluster`, `CheckClusterVisibility`, `ClusterIdentity`,
+  `ClusterHealth`, `ClusterCapacity`, `ClusterNodeStats`, and package-level
+  `Fetch*` counterparts) backed by a shared generic `fetchScopedCluster`
+  helper, plus bounded GraphQL schema type introspection (`IntrospectTypes` /
+  `FetchTypeIntrospection`, `ErrInvalidIntrospection`).
+- Add unified `ErrorKind` and `ClassifyError` covering context cancellation,
+  deadlines, `RequestError`, `BackupMonitoringError`, incomplete-read
+  sentinels, oversized responses, and `net.Error`; wrap empty cluster responses
+  in `info.go` and `node_stats.go` with `ErrIncompleteCluster`.
+- Default omitted `Credentials.Name` to `ClientID` in `NewServiceAccount` /
+  `NewServiceAccountJSON` so callers can pass service-account JSON directly.
+- Export shared RSC validators, wire constants, and helpers (`ValidObjectID`,
+  `ValidClusterName`, `ValidUUID`, `NodeStats.Timestamp`,
+  `CloneFilesetInventory`, `FilesetHostRoot*`, `FilesetSLAUnprotected`,
+  `BackupStatusFilter*`, `BackupActivityTypeBackup`, `BackupRawStatus*`, and
+  `ActiveBackupStatusFilters`), removing internal `hostRoot*` and `inventoryID`
+  duplicates and making `monitoringUUID` zero-allocation.
+
 ## v0.5.6 - 2026-12-17
 
 - Migrate all library logging to standard-library `log/slog`: replace

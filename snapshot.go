@@ -172,7 +172,7 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 	const queryTemplate = `query OpsctlFilesetSnapshots($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 
 	var targets []WorkloadSnapshotTarget
-	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
 		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
 		seenCursors := make(map[string]bool)

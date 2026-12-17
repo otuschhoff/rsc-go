@@ -101,7 +101,7 @@ type FilesetTemplate struct {
 func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([]SLAAssignment, error) {
 	const queryTemplate = `query OpsctlFilesets($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	all := []SLAAssignment{}
-	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
 		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
 		seenCursors := make(map[string]bool)

@@ -36,10 +36,6 @@ const (
 	maxReadDuration      = time.Minute
 	slaRetryAttempts     = 3
 	retryBaseDelay       = 100 * time.Millisecond
-
-	hostRootWindows = "WINDOWS_HOST_ROOT"
-	hostRootLinux   = "LINUX_HOST_ROOT"
-	hostRootNAS     = "NAS_HOST_ROOT"
 )
 
 // Credentials is an in-memory service account. It is never persisted by rsc-go.
@@ -108,7 +104,11 @@ func NewServiceAccountJSON(content []byte, endpoint string) (*Client, error) {
 // NewServiceAccount delegates token acquisition and in-memory refresh to the
 // SDK, without its disk cache or credential environment overrides. An empty
 // endpoint uses the API URL derived from the service account's token URI.
+// When Credentials.Name is omitted, ClientID is used as the in-memory label.
 func NewServiceAccount(credentials Credentials, endpoint string) (*Client, error) {
+	if strings.TrimSpace(credentials.Name) == "" {
+		credentials.Name = strings.TrimSpace(credentials.ClientID)
+	}
 	content, err := json.Marshal(credentials)
 	if err != nil {
 		return nil, fmt.Errorf("encode RSC service account: %w", err)

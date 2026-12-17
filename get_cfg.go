@@ -502,7 +502,7 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 	const queryTemplate = `query OpsctlFilesetTemplatesDetailed($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { name } effectiveSlaDomain { name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	var templates []FilesetTemplateConfig
 
-	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
 		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
 		seenCursors := make(map[string]bool)

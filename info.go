@@ -224,7 +224,7 @@ func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpo
 	}
 
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, errors.New("RSC GraphQL response did not include any clusters")
+		return nil, fmt.Errorf("%w: RSC GraphQL response did not include any clusters", ErrIncompleteCluster)
 	}
 
 	apiVersion := ExtractAPIVersion(headers, gqlResp.Extensions)
@@ -538,7 +538,7 @@ func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint strin
 		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 	}
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, errors.New("RSC df query returned no clusters")
+		return nil, fmt.Errorf("%w: RSC df query returned no clusters", ErrIncompleteCluster)
 	}
 
 	dfs := make([]DFInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
@@ -621,7 +621,7 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 	}
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, errors.New("RSC health query returned no clusters")
+		return nil, fmt.Errorf("%w: RSC health query returned no clusters", ErrIncompleteCluster)
 	}
 
 	healths := make([]HealthInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))

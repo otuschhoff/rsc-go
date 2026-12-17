@@ -36,6 +36,15 @@ type NodeStats struct {
 	LoadAvg5MinMilli              *int64 `json:"loadAvg5MinMilli"`
 }
 
+// Timestamp parses the sample's RFC3339Nano observation timestamp in UTC.
+func (sample NodeStats) Timestamp() (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, sample.Time)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return parsed.UTC(), nil
+}
+
 type ClusterNodeStatsInfo struct {
 	ClusterID   string
 	ClusterName string
@@ -167,7 +176,7 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 		variables["after"] = *cursor
 	}
 	if len(result) == 0 {
-		return nil, errors.New("RSC node statistics query returned no clusters")
+		return nil, fmt.Errorf("%w: RSC node statistics query returned no clusters", ErrIncompleteCluster)
 	}
 	return result, nil
 }

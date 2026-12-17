@@ -12,6 +12,13 @@ import (
 
 var ErrIncompleteInventory = errors.New("RSC fileset inventory is incomplete or invalid")
 
+const (
+	FilesetHostRootWindows = "WINDOWS_HOST_ROOT"
+	FilesetHostRootLinux   = "LINUX_HOST_ROOT"
+	FilesetHostRootNAS     = "NAS_HOST_ROOT"
+	FilesetSLAUnprotected  = "UNPROTECTED"
+)
+
 type InventoryLimits struct {
 	MaxPages   int
 	MaxObjects int
@@ -22,6 +29,22 @@ type FilesetInventoryObject struct {
 	ClusterID      string
 	Root           string
 	EffectiveSLAID *string
+}
+
+// CloneFilesetInventory returns a deep copy of rows, including nullable SLA IDs.
+func CloneFilesetInventory(rows []FilesetInventoryObject) []FilesetInventoryObject {
+	if rows == nil {
+		return nil
+	}
+	cloned := make([]FilesetInventoryObject, len(rows))
+	copy(cloned, rows)
+	for index := range cloned {
+		if cloned[index].EffectiveSLAID != nil {
+			value := *cloned[index].EffectiveSLAID
+			cloned[index].EffectiveSLAID = &value
+		}
+	}
+	return cloned
 }
 
 type inventoryPageInfo struct {
@@ -49,8 +72,15 @@ type inventoryTemplate struct {
 	Descendants *inventoryConnection[inventoryObject] `json:"descendantConnection"`
 }
 
-func inventoryID(value string) bool {
-	return value != "" && len(value) <= 128 && utf8.ValidString(value) && !strings.ContainsFunc(value, func(character rune) bool { return unicode.IsSpace(character) || unicode.IsControl(character) })
+// ValidObjectID reports whether value is a non-empty, printable RSC object or
+// cluster identifier within the bounded 128-byte limit.
+func ValidObjectID(value string) bool {
+	return value != "" &&
+		len(value) <= maxObjectIDBytes &&
+		utf8.ValidString(value) &&
+		!strings.ContainsFunc(value, func(character rune) bool {
+			return unicode.IsSpace(character) || unicode.IsControl(character)
+		})
 }
 
 func inventoryComplete[T any](connection *inventoryConnection[T], maxNodes int) bool {
@@ -72,7 +102,7 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 	objects := make([]FilesetInventoryObject, 0)
 	seenObjects, seenTemplates := make(map[string]bool), make(map[string]bool)
 	pages := 0
-	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
 		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
 		seenCursors := make(map[string]bool)
@@ -98,18 +128,20 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 			}
 			connection := response.Data.Filesets
 			for _, template := range *connection.Nodes {
-				if template == nil || !inventoryID(template.ID) || seenTemplates[template.ID] || !inventoryComplete(template.Descendants, maxPageSize) || *template.Descendants.PageInfo.HasNextPage {
+				if template == nil || !ValidObjectID(template.ID) || seenTemplates[template.ID] ||
+					!inventoryComplete(template.Descendants, maxPageSize) || *template.Descendants.PageInfo.HasNextPage {
 					return nil, ErrIncompleteInventory
 				}
 				seenTemplates[template.ID] = true
 				for _, object := range *template.Descendants.Nodes {
-					if object == nil || !inventoryID(object.ID) || seenObjects[object.ID] || object.Cluster == nil || !inventoryID(object.Cluster.ID) || len(objects) >= limits.MaxObjects {
+					if object == nil || !ValidObjectID(object.ID) || seenObjects[object.ID] ||
+						object.Cluster == nil || !ValidObjectID(object.Cluster.ID) || len(objects) >= limits.MaxObjects {
 						return nil, ErrIncompleteInventory
 					}
 					seenObjects[object.ID] = true
 					var policy *string
 					if object.EffectiveSLA != nil && object.EffectiveSLA.ID != nil {
-						if !inventoryID(*object.EffectiveSLA.ID) {
+						if !ValidObjectID(*object.EffectiveSLA.ID) {
 							return nil, ErrIncompleteInventory
 						}
 						value := *object.EffectiveSLA.ID

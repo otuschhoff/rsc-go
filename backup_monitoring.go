@@ -279,7 +279,33 @@ func BackupActivitySourceCapabilities() BackupActivityCapabilities {
 	return BackupActivityCapabilities{ScopedSeriesObservations: true, SourceTimeWindows: true}
 }
 
+const (
+	BackupStatusFilterRunning   = "RUNNING"
+	BackupStatusFilterQueued    = "QUEUED"
+	BackupStatusFilterCanceling = "CANCELING"
+
+	BackupActivityTypeBackup = "Backup"
+
+	BackupRawStatusRunning   = "Running"
+	BackupRawStatusQueued    = "Queued"
+	BackupRawStatusCanceling = "Canceling"
+)
+
+// ActiveBackupStatusFilters returns the canonical active backup filter statuses.
+func ActiveBackupStatusFilters() []string {
+	return []string{BackupStatusFilterRunning, BackupStatusFilterQueued, BackupStatusFilterCanceling}
+}
+
+// ValidUUID reports whether value is a canonical lowercase nonzero UUID.
+func ValidUUID(value string) bool {
+	return validUUID(value, false)
+}
+
 func monitoringUUID(value string) bool {
+	return validUUID(value, true)
+}
+
+func validUUID(value string, allowUpper bool) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
 		return false
 	}
@@ -289,7 +315,10 @@ func monitoringUUID(value string) bool {
 			continue
 		}
 		c := value[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+		isDigit := c >= '0' && c <= '9'
+		isLower := c >= 'a' && c <= 'f'
+		isUpper := allowUpper && c >= 'A' && c <= 'F'
+		if !isDigit && !isLower && !isUpper {
 			return false
 		}
 		if c != '0' {

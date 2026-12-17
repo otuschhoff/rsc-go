@@ -239,7 +239,7 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
 	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
 	var assignments []SLAAssignment
-	for _, root := range []string{hostRootWindows, hostRootLinux} {
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux} {
 		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
 		seenCursors := make(map[string]bool)
@@ -397,7 +397,7 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 		}
 		for _, object := range response.Data.ProtectedObjects.Nodes {
 			kind := strings.ToUpper(object.ObjectType)
-			if kind == "NAS_FILESET" || kind == hostRootNAS || strings.HasPrefix(kind, "NAS_SHARE/") {
+			if kind == "NAS_FILESET" || kind == FilesetHostRootNAS || strings.HasPrefix(kind, "NAS_SHARE/") {
 				continue
 			}
 			if object.IsArchived || object.IsUnprotected || object.EffectiveSLAID != slaID {
