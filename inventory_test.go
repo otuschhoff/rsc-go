@@ -33,7 +33,7 @@ func TestBoundedFilesetInventory(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				writer.Header().Set("Content-Type", "application/json")
 				requests++
 				_, _ = io.WriteString(writer, `{"data":{"filesetTemplates":`+test.connection+`}}`)

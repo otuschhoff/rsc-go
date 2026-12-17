@@ -149,14 +149,14 @@ func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([
 				}
 			}
 			pageInfo := response.Data.Filesets.PageInfo
-			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset")
+			if err != nil {
+				return nil, err
+			}
+			if !more {
 				break
 			}
-			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-				return nil, errors.New("RSC fileset pagination did not advance")
-			}
-			seenCursors[*pageInfo.EndCursor] = true
-			after = pageInfo.EndCursor
+			after = next
 		}
 	}
 	return all, nil
@@ -284,34 +284,27 @@ func FetchNASSources(ctx context.Context, client *http.Client, endpoint string) 
 			}
 		}
 		pageInfo := response.Data.Shares.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "NAS share")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-			return nil, errors.New("RSC NAS share pagination did not advance")
-		}
-		seenCursors[*pageInfo.EndCursor] = true
-		after = pageInfo.EndCursor
+		after = next
 	}
 	return sources, nil
 }
 
 func EnrichFilesetsNASSources(rows []SLAAssignment, sources []NASSource) []SLAAssignment {
-	index := make(map[string]NASSource)
+	index := make(map[string]NASSourceMatch, len(sources))
 	for _, source := range sources {
-		for _, key := range NASSourceKeys(source.Name, source.ExportPoint) {
-			if _, exists := index[key]; !exists {
-				index[key] = source
-			}
-		}
+		AddNASSource(index, source)
 	}
 	for rowIndex := range rows {
-		for _, key := range NASSourceLookupKeys(rows[rowIndex]) {
-			if source, ok := index[key]; ok {
-				rows[rowIndex].Host = source.HostAddress
-				rows[rowIndex].ShareType = source.ShareType
-				break
-			}
+		if source, ok := LookupNASSource(index, NASSourceLookupKeys(rows[rowIndex])); ok {
+			rows[rowIndex].Host = source.HostAddress
+			rows[rowIndex].ShareType = source.ShareType
 		}
 	}
 	return rows

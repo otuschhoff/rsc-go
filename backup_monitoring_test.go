@@ -277,7 +277,7 @@ func TestActiveBackupActivityRevisionsAndChildLifecycle(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
 	})}
 	options := BackupActiveActivityReadOptions{Scope: monitoringFixtureOptions().Scope, Statuses: []string{"RUNNING"}, Limits: monitoringFixtureOptions().Limits}
-	var observations []BackupActivityObservation
+	observations := make([]BackupActivityObservation, 0, 4)
 	for range 4 {
 		read, err := ReadActiveBackupActivityObservations(t.Context(), client, "https://fixture.invalid/api/graphql", options)
 		if err != nil {
@@ -707,7 +707,7 @@ func TestProtectionTaskReportRevisionsAndUnknownExecutionSemantics(t *testing.T)
 		body, _ := json.Marshal(monitoringTaskReportFixtureConnection([]any{row, concurrent}, false, nil))
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
 	})}
-	var observations []BackupTaskReportObservation
+	observations := make([]BackupTaskReportObservation, 0, 4)
 	for range 4 {
 		read, err := ReadProtectionTaskReports(t.Context(), client, "https://fixture.invalid/api/graphql", monitoringTaskReportFixtureOptions())
 		if err != nil || len(read.Observations) != 2 {
@@ -1076,7 +1076,7 @@ func TestBackupMonitoringInvalidOptions(t *testing.T) {
 
 func TestBackupMonitoringRetryResetAndLateRevisions(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		requests++
 		writer.Header().Set("Content-Type", "application/json")
 		row := monitoringFixtureRow()
@@ -1089,7 +1089,7 @@ func TestBackupMonitoringRetryResetAndLateRevisions(t *testing.T) {
 		_ = json.NewEncoder(writer).Encode(monitoringFixtureConnection([]any{row}, false, nil))
 	}))
 	defer server.Close()
-	var observations []BackupActivityObservation
+	observations := make([]BackupActivityObservation, 0, 4)
 	for range 4 {
 		read, err := ReadBackupActivityObservations(t.Context(), server.Client(), server.URL, monitoringFixtureOptions())
 		if err != nil {

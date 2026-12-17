@@ -279,8 +279,8 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 			} `json:"data"`
 			Errors []GraphQLError `json:"errors"`
 		}
-		if err := json.Unmarshal(body, &gqlResp); err != nil {
-			return nil, fmt.Errorf("parse RSC SLA response: %w", err)
+		if unmarshalErr := json.Unmarshal(body, &gqlResp); unmarshalErr != nil {
+			return nil, fmt.Errorf("parse RSC SLA response: %w", unmarshalErr)
 		}
 		if len(gqlResp.Errors) > 0 {
 			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
@@ -313,17 +313,27 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 		}
 
 		pageInfo := gqlResp.Data.SLADomains.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "SLA policy")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-			return nil, errors.New("RSC SLA policy pagination did not advance")
-		}
-		seenCursors[*pageInfo.EndCursor] = true
-		cursor = pageInfo.EndCursor
+		cursor = next
 	}
 	return policies, nil
 }
+
+const (
+	minutesPerDay          = 24 * 60
+	hoursPerDay            = 24
+	daysPerWeek            = 7
+	daysPerMonth           = 30
+	daysPerQuarter         = 90
+	daysPerYear            = 365
+	maxArchivalLocationLen = 36
+)
 
 func SummarizeSchedule(schedule SLASnapshotSchedule) string {
 	name, basic, ok := FirstSchedulePeriod(schedule)
@@ -348,26 +358,26 @@ func RetentionDays(schedule SLASnapshotSchedule) int {
 	}
 	switch strings.ToUpper(strings.TrimSpace(basic.RetentionUnit)) {
 	case "MINUTES":
-		return basic.Retention / (24 * 60)
+		return basic.Retention / minutesPerDay
 	case "HOURS":
-		return basic.Retention / 24
+		return basic.Retention / hoursPerDay
 	case "DAYS":
 		return basic.Retention
 	case "WEEKS":
-		return basic.Retention * 7
+		return basic.Retention * daysPerWeek
 	case "MONTHS":
-		return basic.Retention * 30
+		return basic.Retention * daysPerMonth
 	case "QUARTERS":
-		return basic.Retention * 90
+		return basic.Retention * daysPerQuarter
 	case "YEARS":
-		return basic.Retention * 365
+		return basic.Retention * daysPerYear
 	default:
 		return 0
 	}
 }
 
 func FirstSchedulePeriod(schedule SLASnapshotSchedule) (string, SLABasicSchedule, bool) {
-	periods := []struct {
+	periods := [...]struct {
 		name string
 		data SLASchedulePeriod
 	}{
@@ -398,7 +408,7 @@ func SummarizeArchival(specs []SLAArchivalSpec) string {
 		if location == "" {
 			location = "unknown"
 		}
-		location = ShortenText(location, 36)
+		location = ShortenText(location, maxArchivalLocationLen)
 		if spec.Threshold == 0 {
 			parts = append(parts, location)
 			continue

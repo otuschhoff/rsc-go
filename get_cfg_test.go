@@ -61,3 +61,19 @@ func TestFilterRSCConfigDumpByCluster(t *testing.T) {
 		t.Fatalf("filtered NAS shares = %+v, want share1", filtered.NASShares)
 	}
 }
+
+func TestConvertSLADetailToConfigDoesNotMutateInput(t *testing.T) {
+	objectTypes := []string{"VMWARE_VIRTUAL_MACHINE", "LINUX_FILESET"}
+	detail := SLADetail{
+		ID:          "sla-1",
+		Name:        "Gold",
+		ObjectTypes: objectTypes,
+	}
+	cfg := ConvertSLADetailToConfig(detail, nil)
+	if objectTypes[0] != "VMWARE_VIRTUAL_MACHINE" || objectTypes[1] != "LINUX_FILESET" {
+		t.Fatalf("caller ObjectTypes slice was mutated: %v", objectTypes)
+	}
+	if len(cfg.ObjectTypes) != 2 || cfg.ObjectTypes[0] != "LINUX_FILESET" || cfg.ObjectTypes[1] != "VMWARE_VIRTUAL_MACHINE" {
+		t.Fatalf("config ObjectTypes = %v, want sorted copy", cfg.ObjectTypes)
+	}
+}

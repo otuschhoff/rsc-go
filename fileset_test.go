@@ -75,3 +75,22 @@ func TestLooksLikeRSCSLAID(t *testing.T) {
 		t.Fatal("SLA name must not be recognized as an ID")
 	}
 }
+
+func TestEnrichFilesetsNASSourcesSkipsAmbiguousMatches(t *testing.T) {
+	rows := []SLAAssignment{
+		{Instance: "/shared", Path: "/shared"},
+		{Instance: "/unique", Path: "/unique"},
+	}
+	sources := []NASSource{
+		{Name: "shared", ExportPoint: "/shared", HostAddress: "nas-a.example", ShareType: "NFS"},
+		{Name: "shared", ExportPoint: "/shared", HostAddress: "nas-b.example", ShareType: "NFS"},
+		{Name: "unique", ExportPoint: "/unique", HostAddress: "nas-c.example", ShareType: "CIFS"},
+	}
+	enriched := EnrichFilesetsNASSources(rows, sources)
+	if enriched[0].Host != "" || enriched[0].ShareType != "" {
+		t.Fatalf("ambiguous NAS source was applied: %+v", enriched[0])
+	}
+	if enriched[1].Host != "nas-c.example" || enriched[1].ShareType != "CIFS" {
+		t.Fatalf("unambiguous NAS source was not applied: %+v", enriched[1])
+	}
+}

@@ -344,15 +344,14 @@ func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoi
 				}
 			}
 			pageInfo := response.Data.FilesetTemplates.PageInfo
-			if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
+			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA fileset assignment")
+			if err != nil {
+				return nil, err
+			}
+			if !more {
 				break
 			}
-			if len(pageInfo.EndCursor) > maxCursorBytes || seenCursors[pageInfo.EndCursor] {
-				return nil, errors.New("RSC SLA fileset assignment pagination did not advance")
-			}
-			seenCursors[pageInfo.EndCursor] = true
-			next := pageInfo.EndCursor
-			after = &next
+			after = next
 		}
 	}
 	return assignments, nil
@@ -422,15 +421,14 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 			})
 		}
 		pageInfo := response.Data.ProtectedObjects.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA protected objects")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		if len(pageInfo.EndCursor) > maxCursorBytes || seenCursors[pageInfo.EndCursor] {
-			return nil, errors.New("RSC SLA protected objects pagination did not advance")
-		}
-		seenCursors[pageInfo.EndCursor] = true
-		next := pageInfo.EndCursor
-		after = &next
+		after = next
 	}
 	return assignments, nil
 }

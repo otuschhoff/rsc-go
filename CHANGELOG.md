@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.5.3 - 2026-12-17
+
+- Prevent `ConvertSLADetailToConfig` from mutating caller-supplied
+  `ObjectTypes` slices in place, unify `EnrichFilesetsNASSources` on
+  `NASSourceMatch` to skip ambiguous share keys consistently, remove dead
+  `time.ParseInLocation` branches in snapshot/timeframe parsing, and cap
+  parallel workload/activity worker concurrency at 64.
+- Hoist per-row wildcard normalization in `FilterSnapshots` and case folding
+  in `MatchActivityToSnapshot`, use stack-allocated fixed arrays for date/time
+  layouts, schedule periods, and search fields, and eliminate string
+  concatenations in `get_cfg.go` sort comparators.
+- Consolidate legacy pagination cursor advancement into `advanceCursor` and
+  deduplicate monitoring timestamp normalization, limit validation, cursor
+  advancement, and error-checked revision fingerprinting in
+  `backup_monitoring.go`.
+- Replace magic retention/display and timestamp/duration heuristic constants
+  with named constants, preallocate test observation slices (clearing all
+  NilAway findings repo-wide), and add regression tests for SLA config
+  immutability and ambiguous NAS fileset enrichment.
+
 ## v0.5.2 - 2026-12-17
 
 - Migrate interpolated GraphQL queries and pagination cursors across cluster,

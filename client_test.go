@@ -114,7 +114,7 @@ func TestClientValidation(t *testing.T) {
 
 func TestServiceAccountBlocksTokenRedirects(t *testing.T) {
 	var redirected atomic.Int32
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		redirected.Add(1)
 		http.Error(w, "must not receive credentials", http.StatusUnauthorized)
 	}))
@@ -144,7 +144,7 @@ func TestRequestRetryClassificationWithJSONErrors(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusForbidden, http.StatusOK} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			attempts := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				attempts++
 				w.Header().Set("Content-Type", "application/json")
 				if attempts < 3 {
@@ -205,7 +205,7 @@ func TestAuthorizedClientPreservesErrorsAndOptions(t *testing.T) {
 
 func TestClientBlocksRedirects(t *testing.T) {
 	var redirected atomic.Int32
-	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		redirected.Add(1)
 		_, _ = io.WriteString(w, `{"data":{"ok":true}}`)
 	}))

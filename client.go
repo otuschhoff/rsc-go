@@ -21,15 +21,16 @@ import (
 )
 
 const (
-	defaultPageSize   = 100
-	maxPageSize       = 100
-	maxResponseBytes  = 4 << 20
-	maxCursorBytes    = 4096
-	maxBoundedPages   = 100
-	maxBoundedResults = 10000
-	maxReadDuration   = time.Minute
-	slaRetryAttempts  = 3
-	defaultLogLevel   = 2
+	defaultPageSize      = 100
+	maxPageSize          = 100
+	maxResponseBytes     = 4 << 20
+	maxCursorBytes       = 4096
+	maxBoundedPages      = 100
+	maxBoundedResults    = 10000
+	maxWorkerConcurrency = 64
+	maxReadDuration      = time.Minute
+	slaRetryAttempts     = 3
+	defaultLogLevel      = 2
 
 	hostRootWindows = "WINDOWS_HOST_ROOT"
 	hostRootLinux   = "LINUX_HOST_ROOT"
@@ -255,6 +256,18 @@ func boundedHTTPClient(client *http.Client) *http.Client {
 	}
 	bound.Transport = boundedTransport{next: next}
 	return &bound
+}
+
+func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label string) (*string, bool, error) {
+	if !hasNext || cursor == nil || strings.TrimSpace(*cursor) == "" {
+		return nil, false, nil
+	}
+	next := *cursor
+	if len(next) > maxCursorBytes || seen[next] {
+		return nil, false, fmt.Errorf("RSC %s pagination did not advance", label)
+	}
+	seen[next] = true
+	return &next, true, nil
 }
 
 type observedTransport struct {

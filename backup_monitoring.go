@@ -216,10 +216,51 @@ func (observation BackupActivityObservation) IsPolarisEventSeries() (bool, bool)
 	return observation.source.IsPolaris.value, observation.source.IsPolaris.known
 }
 
-func (observation BackupActivityObservation) RevisionFingerprint() string {
-	body, _ := json.Marshal(observation.source)
+func monitoringRevisionFingerprint(source any) string {
+	body, err := json.Marshal(source)
+	if err != nil {
+		panic("rsc: marshal validated monitoring observation: " + err.Error())
+	}
 	digest := sha256.Sum256(body)
 	return hex.EncodeToString(digest[:])
+}
+
+func monitoringNormalizeTimestamps(timestamps ...*monitoringNullable[time.Time]) bool {
+	for _, timestamp := range timestamps {
+		if !timestamp.known {
+			continue
+		}
+		timestamp.value = timestamp.value.UTC()
+		if timestamp.value.Year() < 0 || timestamp.value.Year() > 9999 {
+			return false
+		}
+	}
+	return true
+}
+
+func monitoringLimitsValid(limits BackupActivityReadLimits) bool {
+	return limits.PageSize >= 1 && limits.PageSize <= maxPageSize &&
+		limits.MaxPages >= 1 && limits.MaxPages <= maxBoundedPages &&
+		limits.MaxResults >= 1 && limits.MaxResults <= maxBoundedResults &&
+		limits.MaxDuration > 0 && limits.MaxDuration <= maxReadDuration
+}
+
+func monitoringAdvanceCursor(seen map[string]bool, pageInfo *inventoryPageInfo) (string, *string, bool, bool) {
+	if pageInfo.EndCursor != nil && (len(*pageInfo.EndCursor) > maxCursorBytes || !utf8.ValidString(*pageInfo.EndCursor)) {
+		return "", nil, false, false
+	}
+	if !*pageInfo.HasNextPage {
+		return "", nil, false, true
+	}
+	if pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" || seen[*pageInfo.EndCursor] {
+		return "", nil, false, false
+	}
+	seen[*pageInfo.EndCursor] = true
+	return *pageInfo.EndCursor, pageInfo.EndCursor, true, true
+}
+
+func (observation BackupActivityObservation) RevisionFingerprint() string {
+	return monitoringRevisionFingerprint(observation.source)
 }
 
 type BackupActivityCapabilities struct {
@@ -393,9 +434,7 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	invalidWindow := window.Start.IsZero() || window.End.IsZero() || !window.Start.Before(window.End) || startOffset != 0 || endOffset != 0 ||
 		(window.Field != BackupActivityUpdatedTime && window.Field != BackupActivityStartTime)
 	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(workloads)+len(clusters) == 0 ||
-		(!active && invalidWindow) || (active && len(options.Statuses) == 0) ||
-		limits.PageSize < 1 || limits.PageSize > maxPageSize || limits.MaxPages < 1 || limits.MaxPages > maxBoundedPages ||
-		limits.MaxResults < 1 || limits.MaxResults > maxBoundedResults || limits.MaxDuration <= 0 || limits.MaxDuration > maxReadDuration {
+		(!active && invalidWindow) || (active && len(options.Statuses) == 0) || !monitoringLimitsValid(limits) {
 		return fail(ErrBackupMonitoringOptions, nil)
 	}
 	statuses := make(map[string]bool)
@@ -490,13 +529,8 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 				(len(statuses) > 0 && !statuses[monitoringEventStatus(source.LastActivityStatus)]) {
 				return fail(ErrBackupMonitoringIncomplete, nil)
 			}
-			for _, timestamp := range []*monitoringNullable[time.Time]{&source.StartTime, &source.LastUpdated, &source.LastEventAddedAt, &source.LastVerifiedAt} {
-				if timestamp.known {
-					timestamp.value = timestamp.value.UTC()
-					if timestamp.value.Year() < 0 || timestamp.value.Year() > 9999 {
-						return fail(ErrBackupMonitoringIncomplete, nil)
-					}
-				}
+			if !monitoringNormalizeTimestamps(&source.StartTime, &source.LastUpdated, &source.LastEventAddedAt, &source.LastVerifiedAt) {
+				return fail(ErrBackupMonitoringIncomplete, nil)
 			}
 			sourceTime := source.LastUpdated
 			if window.Field == BackupActivityStartTime {
@@ -512,22 +546,15 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 			read.Results++
 			read.Observations = append(read.Observations, BackupActivityObservation{source: *source, collectedAt: collectedAt})
 		}
-		pageInfo := connection.PageInfo
-		read.Continuation = ""
-		if pageInfo.EndCursor != nil {
-			if len(*pageInfo.EndCursor) > maxCursorBytes || !utf8.ValidString(*pageInfo.EndCursor) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-		}
-		if !*pageInfo.HasNextPage {
-			break
-		}
-		if pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" || seenCursors[*pageInfo.EndCursor] {
+		continuation, nextAfter, hasMore, ok := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
+		read.Continuation = continuation
+		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
-		seenCursors[*pageInfo.EndCursor] = true
-		read.Continuation = *pageInfo.EndCursor
-		after = pageInfo.EndCursor
+		if !hasMore {
+			break
+		}
+		after = nextAfter
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(ErrBackupMonitoringRequest, err)
@@ -609,9 +636,7 @@ func (observation BackupTaskchainObservation) ElapsedDuration() (time.Duration, 
 }
 
 func (observation BackupTaskchainObservation) RevisionFingerprint() string {
-	body, _ := json.Marshal(observation.source)
-	digest := sha256.Sum256(body)
-	return hex.EncodeToString(digest[:])
+	return monitoringRevisionFingerprint(observation.source)
 }
 
 type BackupTaskchainReadOptions struct {
@@ -687,13 +712,8 @@ func ReadKnownBackupTaskchains(ctx context.Context, client *http.Client, endpoin
 			!source.StartTime.present || !source.EndTime.present || !source.ProgressedAt.present || !source.TaskAttempts.present {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
-		for _, timestamp := range []*monitoringNullable[time.Time]{&source.StartTime, &source.EndTime, &source.ProgressedAt} {
-			if timestamp.known {
-				timestamp.value = timestamp.value.UTC()
-				if timestamp.value.Year() < 0 || timestamp.value.Year() > 9999 {
-					return fail(ErrBackupMonitoringIncomplete, nil)
-				}
-			}
+		if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime, &source.ProgressedAt) {
+			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
 		read.Observations = append(read.Observations, BackupTaskchainObservation{source: source, collectedAt: time.Now().UTC()})
 	}
@@ -850,9 +870,7 @@ func (observation BackupTaskReportObservation) BoundaryElapsedDuration() (time.D
 }
 
 func (observation BackupTaskReportObservation) RevisionFingerprint() string {
-	body, _ := json.Marshal(observation.source)
-	digest := sha256.Sum256(body)
-	return hex.EncodeToString(digest[:])
+	return monitoringRevisionFingerprint(observation.source)
 }
 
 type BackupTaskReportRead struct {
@@ -917,9 +935,7 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 	_, endOffset := options.End.Zone()
 	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(clusters) == 0 || !validStatuses || !validTypes ||
 		options.Start.IsZero() || options.End.IsZero() || !options.Start.Before(options.End) || startOffset != 0 || endOffset != 0 ||
-		options.Start.Year() < 0 || options.End.Year() > 9999 ||
-		limits.PageSize < 1 || limits.PageSize > maxPageSize || limits.MaxPages < 1 || limits.MaxPages > maxBoundedPages ||
-		limits.MaxResults < 1 || limits.MaxResults > maxBoundedResults || limits.MaxDuration <= 0 || limits.MaxDuration > maxReadDuration {
+		options.Start.Year() < 0 || options.End.Year() > 9999 || !monitoringLimitsValid(limits) {
 		return fail(ErrBackupMonitoringOptions, nil)
 	}
 	if err := ValidateEndpoint(endpoint); err != nil {
@@ -983,13 +999,8 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 				len(source.ReportJobInstanceID.value) > maxCursorBytes {
 				return fail(ErrBackupMonitoringIncomplete, nil)
 			}
-			for _, timestamp := range []*monitoringNullable[time.Time]{&source.StartTime, &source.EndTime} {
-				if timestamp.known {
-					timestamp.value = timestamp.value.UTC()
-					if timestamp.value.Year() < 0 || timestamp.value.Year() > 9999 {
-						return fail(ErrBackupMonitoringIncomplete, nil)
-					}
-				}
+			if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime) {
+				return fail(ErrBackupMonitoringIncomplete, nil)
 			}
 			if !source.EndTime.known || !source.EndTime.value.After(options.Start) || !source.EndTime.value.Before(options.End) {
 				return fail(ErrBackupMonitoringIncomplete, nil)
@@ -1012,20 +1023,15 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 				read.Results++
 			}
 		}
-		pageInfo := connection.PageInfo
-		read.Continuation = ""
-		if pageInfo.EndCursor != nil && (len(*pageInfo.EndCursor) > maxCursorBytes || !utf8.ValidString(*pageInfo.EndCursor)) {
+		continuation, nextAfter, hasMore, ok := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
+		read.Continuation = continuation
+		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
-		if !*pageInfo.HasNextPage {
+		if !hasMore {
 			break
 		}
-		if pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" || seenCursors[*pageInfo.EndCursor] {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		seenCursors[*pageInfo.EndCursor] = true
-		read.Continuation = *pageInfo.EndCursor
-		after = pageInfo.EndCursor
+		after = nextAfter
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(ErrBackupMonitoringRequest, err)

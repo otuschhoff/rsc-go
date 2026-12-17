@@ -160,7 +160,7 @@ func TestNASFilesetSourcesRejectIncompleteInventory(t *testing.T) {
 	for _, scenario := range []string{"missing", "nodes", "page", "status", "empty-cursor", "cycle", "failure", "cancelled"} {
 		t.Run(scenario, func(t *testing.T) {
 			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				calls++
 				w.Header().Set("Content-Type", "application/json")
 				if scenario == "failure" && calls > 1 {

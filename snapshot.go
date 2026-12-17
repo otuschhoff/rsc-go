@@ -16,7 +16,13 @@ import (
 	"time"
 )
 
-const activityMatchWindow = 30 * time.Minute
+const (
+	activityMatchWindow = 30 * time.Minute
+	// Heuristic thresholds separating seconds, milliseconds, and nanoseconds
+	// for untyped numeric timestamps/durations returned by GraphQL.
+	unixMillisThreshold     = 1e11
+	durationMillisThreshold = 100000
+)
 
 type SnapshotRow struct {
 	ID                string        `json:"id"`
@@ -228,14 +234,14 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 			}
 
 			pageInfo := response.Data.Filesets.PageInfo
-			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset snapshot")
+			if err != nil {
+				return nil, err
+			}
+			if !more {
 				break
 			}
-			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-				return nil, errors.New("RSC fileset snapshot pagination did not advance")
-			}
-			seenCursors[*pageInfo.EndCursor] = true
-			after = pageInfo.EndCursor
+			after = next
 		}
 	}
 
@@ -306,14 +312,14 @@ func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint st
 			})
 		}
 		pageInfo := response.Data.Shares.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "NAS share snapshot")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-			return nil, errors.New("RSC NAS share snapshot pagination did not advance")
-		}
-		seenCursors[*pageInfo.EndCursor] = true
-		after = pageInfo.EndCursor
+		after = next
 	}
 	return targets, nil
 }
@@ -321,6 +327,9 @@ func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint st
 func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
 	if concurrency <= 0 {
 		concurrency = 10
+	}
+	if concurrency > maxWorkerConcurrency {
+		concurrency = maxWorkerConcurrency
 	}
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -549,6 +558,9 @@ func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client,
 	if concurrency < 1 {
 		concurrency = 1
 	}
+	if concurrency > maxWorkerConcurrency {
+		concurrency = maxWorkerConcurrency
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -634,17 +646,17 @@ func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoin
 		}
 		activities = append(activities, response.Data.Activities.Nodes...)
 		pageInfo := response.Data.Activities.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
-			break
-		}
 		if maxResults > 0 && len(activities) >= maxResults {
 			break
 		}
-		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-			return nil, errors.New("RSC backup activity pagination did not advance")
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "backup activity")
+		if err != nil {
+			return nil, err
 		}
-		seenCursors[*pageInfo.EndCursor] = true
-		after = pageInfo.EndCursor
+		if !more {
+			break
+		}
+		after = next
 	}
 	return activities, nil
 }
@@ -664,22 +676,24 @@ func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 	if snap.WorkloadID != "" && act.WorkloadID == snap.WorkloadID {
 		return true
 	}
-	if snap.WorkloadID != "" && strings.Contains(strings.ToLower(act.ObjectID), strings.ToLower(snap.WorkloadID)) {
+	lowerObjectID := strings.ToLower(act.ObjectID)
+	if snap.WorkloadID != "" && strings.Contains(lowerObjectID, strings.ToLower(snap.WorkloadID)) {
 		return true
 	}
-	if snap.Volume != "" && strings.Contains(strings.ToLower(act.ObjectName), strings.ToLower(snap.Volume)) {
+	lowerObjectName := strings.ToLower(act.ObjectName)
+	if snap.Volume != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Volume)) {
 		return true
 	}
-	if snap.Path != "" && strings.Contains(strings.ToLower(act.ObjectName), strings.ToLower(snap.Path)) {
+	if snap.Path != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Path)) {
 		return true
 	}
-	if snap.Instance != "" && strings.Contains(strings.ToLower(act.ObjectName), strings.ToLower(snap.Instance)) {
+	if snap.Instance != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Instance)) {
 		return true
 	}
-	if snap.Template != "" && strings.Contains(strings.ToLower(act.ObjectName), strings.ToLower(snap.Template)) {
+	if snap.Template != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Template)) {
 		return true
 	}
-	if snap.ID != "" && strings.Contains(strings.ToLower(act.ObjectID), strings.ToLower(snap.ID)) {
+	if snap.ID != "" && strings.Contains(lowerObjectID, strings.ToLower(snap.ID)) {
 		return true
 	}
 	return false
@@ -812,7 +826,7 @@ func ParseSnapshotDate(val any) (time.Time, error) {
 		if v == "" || v == "-" {
 			return time.Time{}, nil
 		}
-		layouts := []string{
+		layouts := [...]string{
 			time.RFC3339Nano,
 			time.RFC3339,
 			"2006-01-02T15:04:05.999999999Z07:00",
@@ -826,12 +840,9 @@ func ParseSnapshotDate(val any) (time.Time, error) {
 			if t, err := time.Parse(layout, v); err == nil {
 				return t, nil
 			}
-			if t, err := time.ParseInLocation(layout, v, time.Local); err == nil {
-				return t, nil
-			}
 		}
 		if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
-			if sec > 1e11 {
+			if sec > unixMillisThreshold {
 				return time.UnixMilli(sec), nil
 			}
 			return time.Unix(sec, 0), nil
@@ -839,18 +850,18 @@ func ParseSnapshotDate(val any) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("unrecognized date format: %q", v)
 	case float64:
 		sec := int64(v)
-		if sec > 1e11 {
+		if sec > unixMillisThreshold {
 			return time.UnixMilli(sec), nil
 		}
 		return time.Unix(sec, 0), nil
 	case int64:
-		if v > 1e11 {
+		if v > unixMillisThreshold {
 			return time.UnixMilli(v), nil
 		}
 		return time.Unix(v, 0), nil
 	case int:
 		iv := int64(v)
-		if iv > 1e11 {
+		if iv > unixMillisThreshold {
 			return time.UnixMilli(iv), nil
 		}
 		return time.Unix(iv, 0), nil
@@ -867,27 +878,27 @@ func ParseDuration(val any) time.Duration {
 	case time.Duration:
 		return v
 	case float64:
-		if v > 1e11 {
+		if v > unixMillisThreshold {
 			return time.Duration(v)
 		}
-		if v > 100000 {
+		if v > durationMillisThreshold {
 			return time.Duration(v * float64(time.Millisecond))
 		}
 		return time.Duration(v * float64(time.Second))
 	case int64:
-		if v > 1e11 {
+		if v > unixMillisThreshold {
 			return time.Duration(v)
 		}
-		if v > 100000 {
+		if v > durationMillisThreshold {
 			return time.Duration(v) * time.Millisecond
 		}
 		return time.Duration(v) * time.Second
 	case int:
 		iv := int64(v)
-		if iv > 1e11 {
+		if iv > unixMillisThreshold {
 			return time.Duration(iv)
 		}
-		if iv > 100000 {
+		if iv > durationMillisThreshold {
 			return time.Duration(iv) * time.Millisecond
 		}
 		return time.Duration(iv) * time.Second
@@ -960,7 +971,7 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 		return now.Add(-dur), nil
 	}
 
-	dateOnlyLayouts := []string{
+	dateOnlyLayouts := [...]string{
 		"2006-01-02",
 		"2006/01/02",
 		"01/02/2006",
@@ -974,15 +985,9 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 			}
 			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
 		}
-		if t, err := time.ParseInLocation(layout, val, now.Location()); err == nil {
-			if isEnd {
-				return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 999999999, now.Location()), nil
-			}
-			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, now.Location()), nil
-		}
 	}
 
-	dateTimeLayouts := []string{
+	dateTimeLayouts := [...]string{
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02T15:04:05.999999999Z07:00",
@@ -995,9 +1000,6 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 	}
 	for _, layout := range dateTimeLayouts {
 		if t, err := time.Parse(layout, val); err == nil {
-			return t, nil
-		}
-		if t, err := time.ParseInLocation(layout, val, now.Location()); err == nil {
 			return t, nil
 		}
 	}
@@ -1035,7 +1037,7 @@ func MatchesSnapshotSearchTerm(row SnapshotRow, term string) bool {
 		return true
 	}
 	pattern := normalizeWildcardFilter(term)
-	fields := []string{
+	fields := [...]string{
 		row.Path,
 		row.Volume,
 		row.SVM,
@@ -1094,30 +1096,46 @@ func FilterSnapshots(
 	storageFilter = strings.TrimSpace(storageFilter)
 	clusterFilter = strings.TrimSpace(clusterFilter)
 
+	var slaPattern, volumePattern, volumeLower, svmPattern, pathPattern, storagePattern string
+	if slaFilter != "" {
+		slaPattern = normalizeWildcardFilter(slaFilter)
+	}
+	if volumeFilter != "" {
+		volumePattern = normalizeWildcardFilter(volumeFilter)
+		volumeLower = strings.ToLower(volumeFilter)
+	}
+	if svmFilter != "" {
+		svmPattern = normalizeWildcardFilter(svmFilter)
+	}
+	if pathFilter != "" {
+		pathPattern = normalizeWildcardFilter(pathFilter)
+	}
+	if storageFilter != "" {
+		storagePattern = normalizeWildcardFilter(storageFilter)
+	}
+
 	result := make([]SnapshotRow, 0, len(rows))
 	for _, row := range rows {
 		if !MatchesSnapshotSearchTerm(row, searchTerm) {
 			continue
 		}
-		if slaFilter != "" {
-			pattern := normalizeWildcardFilter(slaFilter)
-			if !globMatch(pattern, row.SLAName) &&
-				!globMatch(pattern, row.EffectiveSLAName) &&
-				!globMatch(pattern, row.ConfiguredSLAName) &&
-				!globMatch(pattern, row.ID) {
+		if slaPattern != "" {
+			if !globMatch(slaPattern, row.SLAName) &&
+				!globMatch(slaPattern, row.EffectiveSLAName) &&
+				!globMatch(slaPattern, row.ConfiguredSLAName) &&
+				!globMatch(slaPattern, row.ID) {
 				continue
 			}
 		}
-		if volumeFilter != "" {
-			pattern := normalizeWildcardFilter(volumeFilter)
-			if !globMatch(pattern, row.Volume) &&
-				!globMatch(pattern, path.Base(row.Path)) &&
-				!strings.Contains(strings.ToLower(row.Path), strings.ToLower(volumeFilter)) {
+		if volumePattern != "" {
+			if !globMatch(volumePattern, row.Volume) &&
+				!globMatch(volumePattern, path.Base(row.Path)) &&
+				!strings.Contains(strings.ToLower(row.Path), volumeLower) {
 				continue
 			}
 		}
-		if svmFilter != "" {
-			if !globMatch(normalizeWildcardFilter(svmFilter), row.SVM) {
+		if svmPattern != "" {
+			if !globMatch(svmPattern, row.SVM) {
 				continue
 			}
 		}
@@ -1133,13 +1151,13 @@ func FilterSnapshots(
 				continue
 			}
 		}
-		if pathFilter != "" {
-			if !globMatch(normalizeWildcardFilter(pathFilter), row.Path) {
+		if pathPattern != "" {
+			if !globMatch(pathPattern, row.Path) {
 				continue
 			}
 		}
-		if storageFilter != "" {
-			if !globMatch(normalizeWildcardFilter(storageFilter), row.Storage) {
+		if storagePattern != "" {
+			if !globMatch(storagePattern, row.Storage) {
 				continue
 			}
 		}

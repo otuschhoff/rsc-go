@@ -161,7 +161,7 @@ func TestNodeStatsReadBounds(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				requests++
 				_, _ = writer.Write([]byte(test.body))
 			}))
@@ -248,7 +248,7 @@ func TestFetchRSCSLAPolicies(t *testing.T) {
 
 func TestExecuteRSCSLAGraphQLRetriesTransientStatus(t *testing.T) {
 	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 
 		attempts++

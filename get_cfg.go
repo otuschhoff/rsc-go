@@ -393,7 +393,7 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 		IsDefault:         detail.IsDefault,
 		RetentionLocked:   detail.IsRetentionLocked,
 		RetentionLockMode: detail.RetentionLockMode,
-		ObjectTypes:       detail.ObjectTypes,
+		ObjectTypes:       append([]string(nil), detail.ObjectTypes...),
 	}
 	sort.Strings(cfg.ObjectTypes)
 
@@ -459,9 +459,14 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 		})
 	}
 	sort.Slice(cfg.Assignments, func(i, j int) bool {
-		keyI := cfg.Assignments[i].TargetHost + "|" + cfg.Assignments[i].Path + "|" + cfg.Assignments[i].Instance
-		keyJ := cfg.Assignments[j].TargetHost + "|" + cfg.Assignments[j].Path + "|" + cfg.Assignments[j].Instance
-		return strings.ToLower(keyI) < strings.ToLower(keyJ)
+		a, b := cfg.Assignments[i], cfg.Assignments[j]
+		if !strings.EqualFold(a.TargetHost, b.TargetHost) {
+			return strings.ToLower(a.TargetHost) < strings.ToLower(b.TargetHost)
+		}
+		if !strings.EqualFold(a.Path, b.Path) {
+			return strings.ToLower(a.Path) < strings.ToLower(b.Path)
+		}
+		return strings.ToLower(a.Instance) < strings.ToLower(b.Instance)
 	})
 
 	return cfg
@@ -573,14 +578,14 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 				templates = append(templates, t)
 			}
 			pageInfo := response.Data.Filesets.PageInfo
-			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset template")
+			if err != nil {
+				return nil, err
+			}
+			if !more {
 				break
 			}
-			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-				return nil, errors.New("RSC fileset template pagination did not advance")
-			}
-			seenCursors[*pageInfo.EndCursor] = true
-			after = pageInfo.EndCursor
+			after = next
 		}
 	}
 
@@ -643,20 +648,25 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 			})
 		}
 		pageInfo := response.Data.NASShares.PageInfo
-		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "NAS share detail")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
-			return nil, errors.New("RSC NAS share detail pagination did not advance")
-		}
-		seenCursors[*pageInfo.EndCursor] = true
-		after = pageInfo.EndCursor
+		after = next
 	}
 
 	sort.Slice(shares, func(i, j int) bool {
-		keyI := shares[i].HostAddress + "|" + shares[i].ExportPoint + "|" + shares[i].Name
-		keyJ := shares[j].HostAddress + "|" + shares[j].ExportPoint + "|" + shares[j].Name
-		return strings.ToLower(keyI) < strings.ToLower(keyJ)
+		a, b := shares[i], shares[j]
+		if !strings.EqualFold(a.HostAddress, b.HostAddress) {
+			return strings.ToLower(a.HostAddress) < strings.ToLower(b.HostAddress)
+		}
+		if !strings.EqualFold(a.ExportPoint, b.ExportPoint) {
+			return strings.ToLower(a.ExportPoint) < strings.ToLower(b.ExportPoint)
+		}
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
 	})
 	return shares, nil
 }
