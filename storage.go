@@ -48,8 +48,8 @@ func FetchTargetMappings(ctx context.Context, client *http.Client, endpoint stri
 		return nil, fmt.Errorf("parse target mappings response: %w", err)
 	}
 
-	var results []TargetMappingInfo
-	seen := make(map[string]struct{})
+	results := make([]TargetMappingInfo, 0, len(response.Data.TargetMappings))
+	seen := make(map[string]struct{}, len(response.Data.TargetMappings))
 	for _, tm := range response.Data.TargetMappings {
 		info := TargetMappingInfo{
 			ID:         tm.ID,

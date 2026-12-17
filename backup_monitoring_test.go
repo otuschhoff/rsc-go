@@ -12,10 +12,12 @@ import (
 	"time"
 )
 
-const monitoringFixtureWorkload = "00000000-0000-4000-8000-000000000001"
-const monitoringFixtureCluster = "00000000-0000-4000-8000-000000000002"
-const monitoringFixtureSeries = "00000000-0000-4000-8000-000000000003"
-const monitoringFixtureTaskchain = "00000000-0000-4000-8000-000000000010"
+const (
+	monitoringFixtureWorkload  = "00000000-0000-4000-8000-000000000001"
+	monitoringFixtureCluster   = "00000000-0000-4000-8000-000000000002"
+	monitoringFixtureSeries    = "00000000-0000-4000-8000-000000000003"
+	monitoringFixtureTaskchain = "00000000-0000-4000-8000-000000000010"
+)
 
 func TestActiveBackupActivityMetadata(t *testing.T) {
 	for _, scenario := range []string{"present", "null", "absent", "empty", "malformed"} {
@@ -82,8 +84,10 @@ func TestActiveBackupActivityMetadata(t *testing.T) {
 }
 
 func TestActiveBackupActivityReadFailuresAndBounds(t *testing.T) {
-	for _, scenario := range []string{"empty", "missing connection", "missing nodes", "missing page info", "missing page status", "missing time", "missing bytes",
-		"null row", "out of scope", "duplicate", "unknown state", "terminal state", "missing cursor", "long cursor", "cycle", "page limit", "result limit", "oversize", "malformed", "denied", "transport", "canceled", "deadline"} {
+	for _, scenario := range []string{
+		"empty", "missing connection", "missing nodes", "missing page info", "missing page status", "missing time", "missing bytes",
+		"null row", "out of scope", "duplicate", "unknown state", "terminal state", "missing cursor", "long cursor", "cycle", "page limit", "result limit", "oversize", "malformed", "denied", "transport", "canceled", "deadline",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			options := BackupActiveActivityReadOptions{Scope: monitoringFixtureOptions().Scope, Statuses: []string{"RUNNING"}, Limits: monitoringFixtureOptions().Limits}
 			if scenario == "page limit" {
@@ -201,16 +205,19 @@ func TestActiveBackupActivityReadFailuresAndBounds(t *testing.T) {
 					t.Fatal("limit error identity lost")
 				}
 			}
-			if scenario == "cycle" {
+			switch scenario {
+			case "cycle":
 				if requests != 2 {
 					t.Fatal("unbounded cursor cycle")
 				}
-			} else if scenario == "canceled" {
+			case "canceled":
 				if requests != 0 {
 					t.Fatal("canceled read reached network")
 				}
-			} else if requests != 1 {
-				t.Fatal("extra request/retry/enrichment")
+			default:
+				if requests != 1 {
+					t.Fatal("extra request/retry/enrichment")
+				}
 			}
 		})
 	}
@@ -305,7 +312,8 @@ func TestActiveBackupActivityRevisionsAndChildLifecycle(t *testing.T) {
 			body, _ := json.Marshal(map[string]any{"data": map[string]any{"taskchain": map[string]any{
 				"taskchainUuid": monitoringFixtureTaskchain, "state": state, "parentTaskchainId": monitoringFixtureSeries,
 				"jobType": "opaque-child-type", "startTime": "2026-11-03T10:00:00Z", "endTime": end,
-				"progressedAt": nil, "currentTaskExecutionAttempts": 2}}})
+				"progressedAt": nil, "currentTaskExecutionAttempts": 2,
+			}}})
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
 		})}
 		read, err := ReadKnownBackupTaskchains(t.Context(), childClient, "https://fixture.invalid/api/graphql", BackupTaskchainReadOptions{TaskchainIDs: []string{monitoringFixtureTaskchain}, MaxRequests: 1, MaxDuration: time.Second})
@@ -376,8 +384,10 @@ func TestActiveBackupActivityObservationsWithoutTimeWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := BackupActiveActivityReadOptions{Scope: monitoringFixtureOptions().Scope, Statuses: []string{"RUNNING", "QUEUED", "CANCELING"},
-		Limits: BackupActivityReadLimits{PageSize: 3, MaxPages: 2, MaxResults: 3, MaxDuration: time.Second}}
+	options := BackupActiveActivityReadOptions{
+		Scope: monitoringFixtureOptions().Scope, Statuses: []string{"RUNNING", "QUEUED", "CANCELING"},
+		Limits: BackupActivityReadLimits{PageSize: 3, MaxPages: 2, MaxResults: 3, MaxDuration: time.Second},
+	}
 	read, err := client.ReadActiveBackupActivityObservations(t.Context(), options)
 	if err != nil || !read.Complete || read.Atomic || read.CompleteEventHistory || read.Results != 3 || read.ScannedResults != 3 {
 		t.Fatalf("windowless candidates: %v", err)
@@ -404,27 +414,34 @@ func TestActiveBackupActivityObservationsWithoutTimeWindow(t *testing.T) {
 
 func monitoringTaskReportFixtureOptions() BackupTaskReportReadOptions {
 	baseline := monitoringFixtureOptions()
-	return BackupTaskReportReadOptions{Scope: baseline.Scope, Start: baseline.Window.Start, End: baseline.Window.End,
-		Statuses: []string{"fixture-terminal"}, TaskTypes: []string{"fixture-backup"}, Limits: baseline.Limits}
+	return BackupTaskReportReadOptions{
+		Scope: baseline.Scope, Start: baseline.Window.Start, End: baseline.Window.End,
+		Statuses: []string{"fixture-terminal"}, TaskTypes: []string{"fixture-backup"}, Limits: baseline.Limits,
+	}
 }
 
 func monitoringTaskReportFixtureRow() map[string]any {
-	return map[string]any{"id": 1, "reportJobInstanceId": "opaque-report-column", "objectFid": monitoringFixtureWorkload,
+	return map[string]any{
+		"id": 1, "reportJobInstanceId": "opaque-report-column", "objectFid": monitoringFixtureWorkload,
 		"clusterUuid": monitoringFixtureCluster, "taskCategory": "Protection", "taskType": "fixture-backup", "status": "fixture-terminal",
 		"startTime": "2026-11-03T10:10:00Z", "endTime": "2026-11-03T10:30:00Z", "duration": 123,
-		"dataTransferred": 100, "logicalBytes": 1000, "physicalBytes": nil}
+		"dataTransferred": 100, "logicalBytes": 1000, "physicalBytes": nil,
+	}
 }
 
 func monitoringTaskReportFixtureConnection(rows []any, more bool, cursor any) map[string]any {
 	return map[string]any{"data": map[string]any{"taskDetailConnection": map[string]any{
-		"nodes": rows, "pageInfo": map[string]any{"hasNextPage": more, "endCursor": cursor}}}}
+		"nodes": rows, "pageInfo": map[string]any{"hasNextPage": more, "endCursor": cursor},
+	}}}
 }
 
 func TestProtectionTaskReportsFailures(t *testing.T) {
-	for _, scenario := range []string{"empty", "missing connection", "missing nodes", "missing page info", "missing page status", "null row",
+	for _, scenario := range []string{
+		"empty", "missing connection", "missing nodes", "missing page info", "missing page status", "null row",
 		"wrong cluster", "invalid workload", "wrong category", "wrong type", "wrong status", "missing bytes", "invalid bytes", "missing row ID",
 		"null end", "missing end", "lower boundary", "upper boundary", "invalid UTC", "duplicate", "changed duplicate", "changed duplicate pages", "long report ID",
-		"missing cursor", "long cursor", "cyclic cursor", "page limit", "result limit", "filtered result limit", "page size", "oversize", "malformed", "denied", "GraphQL", "transport", "canceled", "deadline"} {
+		"missing cursor", "long cursor", "cyclic cursor", "page limit", "result limit", "filtered result limit", "page size", "oversize", "malformed", "denied", "GraphQL", "transport", "canceled", "deadline",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			options := monitoringTaskReportFixtureOptions()
 			ctx := t.Context()
@@ -577,16 +594,19 @@ func TestProtectionTaskReportsFailures(t *testing.T) {
 					t.Fatal("limit not classified")
 				}
 			}
-			if scenario == "cyclic cursor" || scenario == "changed duplicate pages" {
+			switch scenario {
+			case "cyclic cursor", "changed duplicate pages":
 				if requests != 2 {
 					t.Fatal("cycle not bounded")
 				}
-			} else if scenario == "canceled" {
+			case "canceled":
 				if requests != 0 {
 					t.Fatal("canceled read reached source")
 				}
-			} else if requests != 1 {
-				t.Fatal("unexpected retry or extra request")
+			default:
+				if requests != 1 {
+					t.Fatal("unexpected retry or extra request")
+				}
 			}
 		})
 	}
@@ -662,8 +682,10 @@ func TestProtectionTaskReportsInvalidOptions(t *testing.T) {
 
 func TestProtectionTaskReportRevisionsAndUnknownExecutionSemantics(t *testing.T) {
 	capabilities := BackupTaskReportSourceCapabilities()
-	if capabilities != (BackupTaskReportCapabilities{ProtectionTaskEnumeration: true, TaskWorkloadClusterBinding: true,
-		EndTimeWindows: true, TaskBoundaryElapsedTime: true, TaskTransferredByteTotals: true}) {
+	if capabilities != (BackupTaskReportCapabilities{
+		ProtectionTaskEnumeration: true, TaskWorkloadClusterBinding: true,
+		EndTimeWindows: true, TaskBoundaryElapsedTime: true, TaskTransferredByteTotals: true,
+	}) {
 		t.Fatal("unsupported execution, history, root/child, retry or transfer guarantee promoted")
 	}
 	eventContract := (BackupActivityObservation{}).DataTransferredContract()
@@ -732,8 +754,10 @@ func TestProtectionTaskReportRevisionsAndUnknownExecutionSemantics(t *testing.T)
 }
 
 func TestProtectionTaskReportsScopedEvidence(t *testing.T) {
-	options := BackupTaskReportReadOptions{Scope: monitoringFixtureOptions().Scope, Start: monitoringFixtureOptions().Window.Start,
-		End: monitoringFixtureOptions().Window.End, Statuses: []string{"fixture-terminal"}, TaskTypes: []string{"fixture-backup"}, Limits: monitoringFixtureOptions().Limits}
+	options := BackupTaskReportReadOptions{
+		Scope: monitoringFixtureOptions().Scope, Start: monitoringFixtureOptions().Window.Start,
+		End: monitoringFixtureOptions().Window.End, Statuses: []string{"fixture-terminal"}, TaskTypes: []string{"fixture-backup"}, Limits: monitoringFixtureOptions().Limits,
+	}
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		requests++
@@ -757,11 +781,14 @@ func TestProtectionTaskReportsScopedEvidence(t *testing.T) {
 		}
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(map[string]any{"data": map[string]any{"taskDetailConnection": map[string]any{
-			"nodes": []any{map[string]any{"id": rowID, "reportJobInstanceId": "opaque-report-column", "objectFid": workload,
+			"nodes": []any{map[string]any{
+				"id": rowID, "reportJobInstanceId": "opaque-report-column", "objectFid": workload,
 				"clusterUuid": monitoringFixtureCluster, "taskCategory": "Protection", "taskType": "fixture-backup", "status": "fixture-terminal",
 				"startTime": "2026-11-03T10:10:00Z", "endTime": "2026-11-03T10:30:00Z", "duration": 123,
-				"dataTransferred": 0, "logicalBytes": 1000, "physicalBytes": nil}},
-			"pageInfo": map[string]any{"hasNextPage": requests == 1, "endCursor": "next"}}}})
+				"dataTransferred": 0, "logicalBytes": 1000, "physicalBytes": nil,
+			}},
+			"pageInfo": map[string]any{"hasNextPage": requests == 1, "endCursor": "next"},
+		}}})
 	}))
 	defer server.Close()
 	client, err := NewClient(server.URL, server.Client())
@@ -1186,7 +1213,8 @@ func TestKnownBackupTaskchainReplayAndBoundaries(t *testing.T) {
 		}
 		_ = json.NewEncoder(writer).Encode(map[string]any{"data": map[string]any{"taskchain": map[string]any{
 			"taskchainUuid": monitoringFixtureTaskchain, "state": "SUCCEEDED", "parentTaskchainId": "", "jobType": "fixture-type",
-			"startTime": "2026-11-03T10:00:00Z", "endTime": "2026-11-03T10:05:00Z", "progressedAt": nil, "currentTaskExecutionAttempts": attempts}}})
+			"startTime": "2026-11-03T10:00:00Z", "endTime": "2026-11-03T10:05:00Z", "progressedAt": nil, "currentTaskExecutionAttempts": attempts,
+		}}})
 	}))
 	defer server.Close()
 	options := BackupTaskchainReadOptions{TaskchainIDs: []string{monitoringFixtureTaskchain}, MaxRequests: 1, MaxDuration: time.Second}
@@ -1354,16 +1382,19 @@ func TestKnownBackupTaskchainFailures(t *testing.T) {
 			if scenario == "denied" && !errors.Is(err, ErrBackupMonitoringDenied) {
 				t.Fatal("denied taskchain not distinguished")
 			}
-			if scenario == "empty options" || scenario == "duplicate IDs" || scenario == "request budget" || scenario == "canceled" {
+			switch scenario {
+			case "empty options", "duplicate IDs", "request budget", "canceled":
 				if requests != 0 {
 					t.Fatal("invalid/canceled request reached network")
 				}
-			} else if scenario == "partial batch" {
+			case "partial batch":
 				if requests != 2 || read.Requests != 2 {
 					t.Fatal("partial batch metadata inaccurate")
 				}
-			} else if requests != 1 {
-				t.Fatal("taskchain request unexpectedly retried")
+			default:
+				if requests != 1 {
+					t.Fatal("taskchain request unexpectedly retried")
+				}
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package rsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -99,16 +100,16 @@ type FilesetTemplate struct {
 }
 
 func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([]SLAAssignment, error) {
-	const queryTemplate = `query OpsctlFilesets { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	const queryTemplate = `query OpsctlFilesets($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	all := []SLAAssignment{}
-	for _, root := range []string{"WINDOWS_HOST_ROOT", "LINUX_HOST_ROOT", "NAS_HOST_ROOT"} {
+	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
-		for {
-			afterValue := "null"
-			if after != nil {
-				afterValue = fmt.Sprintf("%q", *after)
+		seenCursors := make(map[string]bool)
+		for pages := 0; ; pages++ {
+			if pages >= maxBoundedPages {
+				return nil, errors.New("RSC fileset pagination exceeded page limit")
 			}
-			query := fmt.Sprintf(queryTemplate, root, afterValue)
 			var response struct {
 				Data struct {
 					Filesets struct {
@@ -120,7 +121,7 @@ func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([
 					} `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 				return nil, err
 			}
 			for _, template := range response.Data.Filesets.Nodes {
@@ -147,10 +148,15 @@ func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([
 					all = append(all, SLAAssignment{Kind: root, Template: template.Name, Instance: child.Name, Include: include, TargetHost: targetHost, Path: targetPath, ShareType: kind, Cluster: cluster, SLAID: configured.ID, SLAName: effective.Name, ConfiguredSLAName: configured.Name, EffectiveSLAName: effective.Name})
 				}
 			}
-			if !response.Data.Filesets.PageInfo.HasNextPage || response.Data.Filesets.PageInfo.EndCursor == nil {
+			pageInfo := response.Data.Filesets.PageInfo
+			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 				break
 			}
-			after = response.Data.Filesets.PageInfo.EndCursor
+			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+				return nil, errors.New("RSC fileset pagination did not advance")
+			}
+			seenCursors[*pageInfo.EndCursor] = true
+			after = pageInfo.EndCursor
 		}
 	}
 	return all, nil
@@ -239,15 +245,14 @@ func FilterFilesets(rows []SLAAssignment, types []string, sla, svm string, lifs 
 }
 
 func FetchNASSources(ctx context.Context, client *http.Client, endpoint string) ([]NASSource, error) {
-	const queryTemplate = `query OpsctlFilesetNASShares { nasShares(first: 100, after: %s) { nodes { name exportPoint hostAddress shareType primaryFileset { name } } pageInfo { endCursor hasNextPage } } }`
+	const query = `query OpsctlFilesetNASShares($after: String) { nasShares(first: 100, after: $after) { nodes { name exportPoint hostAddress shareType primaryFileset { name } } pageInfo { endCursor hasNextPage } } }`
 	sources := []NASSource{}
 	var after *string
-	for {
-		afterValue := "null"
-		if after != nil {
-			afterValue = fmt.Sprintf("%q", *after)
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS share pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(queryTemplate, afterValue)
 		var response struct {
 			Data struct {
 				Shares struct {
@@ -267,7 +272,7 @@ func FetchNASSources(ctx context.Context, client *http.Client, endpoint string) 
 				} `json:"nasShares"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		for _, share := range response.Data.Shares.Nodes {
@@ -278,10 +283,15 @@ func FetchNASSources(ctx context.Context, client *http.Client, endpoint string) 
 				sources = append(sources, source)
 			}
 		}
-		if !response.Data.Shares.PageInfo.HasNextPage || response.Data.Shares.PageInfo.EndCursor == nil {
+		pageInfo := response.Data.Shares.PageInfo
+		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 			break
 		}
-		after = response.Data.Shares.PageInfo.EndCursor
+		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+			return nil, errors.New("RSC NAS share pagination did not advance")
+		}
+		seenCursors[*pageInfo.EndCursor] = true
+		after = pageInfo.EndCursor
 	}
 	return sources, nil
 }

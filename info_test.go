@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -135,8 +136,11 @@ func TestNodeStatsFailures(t *testing.T) {
 func TestNodeStatsInvalidOptions(t *testing.T) {
 	start := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
 	for _, options := range []NodeStatsOptions{
-		{Start: start}, {End: start}, {Start: start, End: start},
-		{Start: start, End: start.Add(-time.Hour)}, {Aggregation: "SUM"},
+		{Start: start},
+		{End: start},
+		{Start: start, End: start},
+		{Start: start, End: start.Add(-time.Hour)},
+		{Aggregation: "SUM"},
 	} {
 		stats, err := FetchNodeStatsForCluster(context.Background(), nil, "", "", options)
 		if err == nil || stats != nil {
@@ -354,14 +358,7 @@ func TestRSCNASSourceLookupKeysHandlesFilesetPaths(t *testing.T) {
 		Path:     "/dabu_25: **",
 	})
 	for _, want := range []string{"dabu_25"} {
-		found := false
-		for _, key := range keys {
-			if key == want {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(keys, want) {
 			t.Fatalf("lookup keys = %#v, want %q", keys, want)
 		}
 	}

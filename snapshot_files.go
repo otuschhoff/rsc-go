@@ -2,6 +2,7 @@ package rsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -41,28 +42,23 @@ func (client *Client) SnapshotFiles(ctx context.Context, snapshotID string, opti
 
 func FetchSnapshotFiles(ctx context.Context, client *http.Client, endpoint, snapshotID string, options SnapshotFilesOptions) (SnapshotFilePage, error) {
 	if strings.TrimSpace(snapshotID) == "" {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot files require a snapshot UUID")
+		return SnapshotFilePage{}, errors.New("RSC snapshot files require a snapshot UUID")
 	}
 	if options.Path == "" {
 		options.Path = "/"
 	}
 	if options.First == 0 {
-		options.First = 100
+		options.First = defaultPageSize
 	}
-	if options.First < 1 || options.First > 100 || (options.After != nil && (strings.TrimSpace(*options.After) == "" || len(*options.After) > 4096)) {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot files require a page size of 1-100 and a nonempty continuation cursor")
+	if options.First < 1 || options.First > maxPageSize || (options.After != nil && (strings.TrimSpace(*options.After) == "" || len(*options.After) > maxCursorBytes)) {
+		return SnapshotFilePage{}, errors.New("RSC snapshot files require a page size of 1-100 and a nonempty continuation cursor")
 	}
 	if ctx == nil || client == nil {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot files require context and HTTP client")
+		return SnapshotFilePage{}, errors.New("RSC snapshot files require context and HTTP client")
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
 	defer cancel()
-	bound := *client
-	next := bound.Transport
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	bound.Transport = inventoryTransport{next: next}
+	bound := boundedHTTPClient(client)
 	const query = `query RSCSnapshotFiles($snapshotID: UUID!, $path: String!, $first: Int!, $after: String, $searchPrefix: String, $isPrefixSearch: Boolean) {
 		browseSnapshotFileConnection(snapshotFid: $snapshotID, path: $path, first: $first, after: $after, searchPrefix: $searchPrefix, isPrefixSearch: $isPrefixSearch) {
 			nodes { absolutePath displayPath path filename fileMode size lastModified statusMessage }
@@ -80,38 +76,38 @@ func FetchSnapshotFiles(ctx context.Context, client *http.Client, endpoint, snap
 			} `json:"browseSnapshotFileConnection"`
 		} `json:"data"`
 	}
-	body, _, err := request(ctx, &bound, endpoint, query, map[string]any{
+	body, _, err := request(ctx, bound, endpoint, query, map[string]any{
 		"snapshotID": snapshotID, "path": options.Path, "first": options.First, "after": options.After,
 		"searchPrefix": options.SearchPrefix, "isPrefixSearch": options.IsPrefixSearch,
 	}, &response, 1)
 	if err != nil {
 		return SnapshotFilePage{}, err
 	}
-	if len(body) > 4<<20 {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file response exceeded 4 MiB")
+	if len(body) > maxResponseBytes {
+		return SnapshotFilePage{}, errors.New("RSC snapshot file response exceeded 4 MiB")
 	}
 	connection := response.Data.Connection
 	if connection == nil || connection.Nodes == nil || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file response is incomplete")
+		return SnapshotFilePage{}, errors.New("RSC snapshot file response is incomplete")
 	}
 	pageInfo := connection.PageInfo
-	if pageInfo.EndCursor != nil && len(*pageInfo.EndCursor) > 4096 {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file cursor exceeded 4096 bytes")
+	if pageInfo.EndCursor != nil && len(*pageInfo.EndCursor) > maxCursorBytes {
+		return SnapshotFilePage{}, errors.New("RSC snapshot file cursor exceeded 4096 bytes")
 	}
 	if *pageInfo.HasNextPage && (pageInfo.EndCursor == nil || *pageInfo.EndCursor == "" || (options.After != nil && *options.After == *pageInfo.EndCursor)) {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file pagination did not advance")
+		return SnapshotFilePage{}, errors.New("RSC snapshot file pagination did not advance")
 	}
 	if len(connection.Nodes) > options.First {
-		return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file response exceeded the requested page size")
+		return SnapshotFilePage{}, errors.New("RSC snapshot file response exceeded the requested page size")
 	}
 	entries := make([]SnapshotFile, 0, len(connection.Nodes))
 	seen := make(map[string]bool)
 	for _, entry := range connection.Nodes {
 		if entry == nil || entry.AbsolutePath == "" || entry.Filename == "" || entry.FileMode == "" || entry.Size == nil {
-			return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file entry is incomplete")
+			return SnapshotFilePage{}, errors.New("RSC snapshot file entry is incomplete")
 		}
 		if seen[entry.AbsolutePath] {
-			return SnapshotFilePage{}, fmt.Errorf("RSC snapshot file response contains duplicate paths")
+			return SnapshotFilePage{}, errors.New("RSC snapshot file response contains duplicate paths")
 		}
 		seen[entry.AbsolutePath] = true
 		entries = append(entries, *entry)
@@ -137,21 +133,21 @@ func (client *Client) SnapshotFileManifest(ctx context.Context, snapshotID, root
 
 func FetchSnapshotFileManifest(ctx context.Context, client *http.Client, endpoint, snapshotID, rootPath string, limits SnapshotManifestLimits) (SnapshotManifest, error) {
 	if ctx == nil {
-		return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest requires context")
+		return SnapshotManifest{}, errors.New("RSC snapshot manifest requires context")
 	}
 	if limits.MaxPages == 0 {
-		limits.MaxPages = 100
+		limits.MaxPages = maxBoundedPages
 	}
 	if limits.MaxEntries == 0 {
-		limits.MaxEntries = 10000
+		limits.MaxEntries = maxBoundedResults
 	}
-	if limits.MaxPages < 1 || limits.MaxPages > 100 || limits.MaxEntries < 1 || limits.MaxEntries > 10000 {
-		return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest limits must be 1-100 pages and 1-10000 entries")
+	if limits.MaxPages < 1 || limits.MaxPages > maxBoundedPages || limits.MaxEntries < 1 || limits.MaxEntries > maxBoundedResults {
+		return SnapshotManifest{}, errors.New("RSC snapshot manifest limits must be 1-100 pages and 1-10000 entries")
 	}
 	if rootPath == "" {
 		rootPath = "/"
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
 	defer cancel()
 	manifest := SnapshotManifest{SnapshotID: snapshotID, RootPath: rootPath, Entries: make([]SnapshotFile, 0)}
 	queue := []string{rootPath}
@@ -164,7 +160,7 @@ func FetchSnapshotFileManifest(ctx context.Context, client *http.Client, endpoin
 		cursors := make(map[string]bool)
 		for {
 			if manifest.Pages >= limits.MaxPages {
-				return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest exceeded its page limit; listing is incomplete")
+				return SnapshotManifest{}, errors.New("RSC snapshot manifest exceeded its page limit; listing is incomplete")
 			}
 			page, err := FetchSnapshotFiles(ctx, client, endpoint, snapshotID, SnapshotFilesOptions{Path: directory, After: after})
 			if err != nil {
@@ -173,17 +169,17 @@ func FetchSnapshotFileManifest(ctx context.Context, client *http.Client, endpoin
 			manifest.Pages++
 			for _, entry := range page.Entries {
 				if seenEntries[entry.AbsolutePath] {
-					return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest encountered duplicate paths; listing is incomplete")
+					return SnapshotManifest{}, errors.New("RSC snapshot manifest encountered duplicate paths; listing is incomplete")
 				}
 				seenEntries[entry.AbsolutePath] = true
 				if len(manifest.Entries) >= limits.MaxEntries {
-					return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest exceeded its entry limit; listing is incomplete")
+					return SnapshotManifest{}, errors.New("RSC snapshot manifest exceeded its entry limit; listing is incomplete")
 				}
 				manifest.Entries = append(manifest.Entries, entry)
 				switch entry.FileMode {
 				case "DIRECTORY":
 					if directories[entry.AbsolutePath] {
-						return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest encountered a directory cycle")
+						return SnapshotManifest{}, errors.New("RSC snapshot manifest encountered a directory cycle")
 					}
 					directories[entry.AbsolutePath] = true
 					queue = append(queue, entry.AbsolutePath)
@@ -196,7 +192,7 @@ func FetchSnapshotFileManifest(ctx context.Context, client *http.Client, endpoin
 				break
 			}
 			if cursors[*page.EndCursor] {
-				return SnapshotManifest{}, fmt.Errorf("RSC snapshot manifest encountered a cursor cycle")
+				return SnapshotManifest{}, errors.New("RSC snapshot manifest encountered a cursor cycle")
 			}
 			cursors[*page.EndCursor] = true
 			after = page.EndCursor

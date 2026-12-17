@@ -3,6 +3,7 @@ package rsc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -189,9 +190,6 @@ func NormalizeGraphQLEndpoint(base string) string {
 		base = strings.Replace(base, "/api/client-token", "/api/graphql", 1)
 		return base
 	}
-	if strings.Contains(base, "/api/") {
-		base = strings.Replace(base, "/api/", "/api/", 1)
-	}
 
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" {
@@ -201,9 +199,18 @@ func NormalizeGraphQLEndpoint(base string) string {
 	return u.String()
 }
 
+func clusterNameFilter(cluster string) (string, string, map[string]any) {
+	clusterName := strings.TrimSpace(cluster)
+	if clusterName == "" || clusterName == "%" {
+		return "", "", nil
+	}
+	return "($clusterName: String)", "filter: {name: $clusterName}, ", map[string]any{"clusterName": clusterName}
+}
+
 func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]ClusterInfo, error) {
-	query := fmt.Sprintf(`query OpsctlRSCInfo { clusterConnection(%sfirst: 100) { nodes { id name version } } }`, ClusterFilterArgument(clusterName))
-	body, headers, err := request(ctx, client, endpoint, query, nil, nil, 1)
+	varDecl, filterArg, variables := clusterNameFilter(clusterName)
+	query := fmt.Sprintf(`query OpsctlRSCInfo%s { clusterConnection(%sfirst: 100) { nodes { id name version } } }`, varDecl, filterArg)
+	body, headers, err := request(ctx, client, endpoint, query, variables, nil, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +224,7 @@ func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpo
 	}
 
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, fmt.Errorf("RSC GraphQL response did not include any clusters")
+		return nil, errors.New("RSC GraphQL response did not include any clusters")
 	}
 
 	apiVersion := ExtractAPIVersion(headers, gqlResp.Extensions)
@@ -238,7 +245,11 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 
 	var policies []SLAPolicy
 	var cursor *string
-	for {
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC SLA policy pagination exceeded page limit")
+		}
 		body, _, err := request(ctx, client, endpoint, query, map[string]any{"after": cursor}, nil, 1)
 		if err != nil {
 			return nil, err
@@ -305,6 +316,10 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 			break
 		}
+		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+			return nil, errors.New("RSC SLA policy pagination did not advance")
+		}
+		seenCursors[*pageInfo.EndCursor] = true
 		cursor = pageInfo.EndCursor
 	}
 	return policies, nil
@@ -451,9 +466,9 @@ func FilterSLAPoliciesBySourceTypes(policies []SLAPolicy, sourceTypes []string) 
 	filtered := make([]SLAPolicy, 0, len(policies))
 	for _, policy := range policies {
 		for _, objectType := range policy.ObjectTypes {
-			normalizedTypes := NormalizeSourceTypes([]string{objectType})
-			if len(normalizedTypes) == 1 {
-				if _, ok := filters[normalizedTypes[0]]; ok {
+			normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(objectType), "_OBJECT_TYPE"))
+			if normalized != "" {
+				if _, ok := filters[normalized]; ok {
 					filtered = append(filtered, policy)
 					break
 				}
@@ -465,15 +480,23 @@ func FilterSLAPoliciesBySourceTypes(policies []SLAPolicy, sourceTypes []string) 
 
 func ShortenText(value string, maximum int) string {
 	value = strings.TrimSpace(value)
-	if len(value) <= maximum {
+	if maximum <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= maximum {
 		return value
 	}
-	return value[:maximum-3] + "..."
+	if maximum <= 3 {
+		return string(runes[:maximum])
+	}
+	return string(runes[:maximum-3]) + "..."
 }
 
 func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]DFInfo, error) {
-	query := fmt.Sprintf(`query OpsctlRSCDF { clusterConnection(%sfirst: 100) { nodes { id name metric { totalCapacity availableCapacity usedCapacity snapshotCapacity liveMountCapacity miscellaneousCapacity pendingSnapshotCapacity cdpCapacity ingestedSnapshotStorage physicalSnapshotStorage ingestedArchivalStorage physicalArchivalStorage averageDailyGrowth immutabilityOverhead lastUpdateTime } } } rcvAccountEntitlement { backupEntitlement { capacity bundle tier redundancy } archiveEntitlement { capacity bundle tier redundancy } entitlements { entitlement { capacity bundle tier redundancy } usedCapacity } } }`, ClusterFilterArgument(clusterName))
-	body, _, err := request(ctx, client, endpoint, query, nil, nil, 1)
+	varDecl, filterArg, variables := clusterNameFilter(clusterName)
+	query := fmt.Sprintf(`query OpsctlRSCDF%s { clusterConnection(%sfirst: 100) { nodes { id name metric { totalCapacity availableCapacity usedCapacity snapshotCapacity liveMountCapacity miscellaneousCapacity pendingSnapshotCapacity cdpCapacity ingestedSnapshotStorage physicalSnapshotStorage ingestedArchivalStorage physicalArchivalStorage averageDailyGrowth immutabilityOverhead lastUpdateTime } } } rcvAccountEntitlement { backupEntitlement { capacity bundle tier redundancy } archiveEntitlement { capacity bundle tier redundancy } entitlements { entitlement { capacity bundle tier redundancy } usedCapacity } } }`, varDecl, filterArg)
+	body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +528,7 @@ func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint strin
 		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 	}
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, fmt.Errorf("RSC df query returned no clusters")
+		return nil, errors.New("RSC df query returned no clusters")
 	}
 
 	dfs := make([]DFInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
@@ -528,8 +551,9 @@ func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint strin
 }
 
 func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]HealthInfo, error) {
-	query := fmt.Sprintf(`query OpsctlRSCHealth { clusterConnection(%sfirst: 100) { nodes { id name status subStatus passesConnectivityCheck clusterNodeConnection(first: 100) { nodes { id hostname ipAddress status subStatus platformType role hardwareHealth { isHealthy message policyName } needsInspection } } clusterDiskConnection(first: 100) { nodes { diskId nodeId status path raidStatus raidType diskMode diskType } } } } }`, ClusterFilterArgument(clusterName))
-	body, _, err := request(ctx, client, endpoint, query, nil, nil, 1)
+	varDecl, filterArg, variables := clusterNameFilter(clusterName)
+	query := fmt.Sprintf(`query OpsctlRSCHealth%s { clusterConnection(%sfirst: 100) { nodes { id name status subStatus passesConnectivityCheck clusterNodeConnection(first: 100) { nodes { id hostname ipAddress status subStatus platformType role hardwareHealth { isHealthy message policyName } needsInspection } } clusterDiskConnection(first: 100) { nodes { diskId nodeId status path raidStatus raidType diskMode diskType } } } } }`, varDecl, filterArg)
+	body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +611,7 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 	}
 	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, fmt.Errorf("RSC health query returned no clusters")
+		return nil, errors.New("RSC health query returned no clusters")
 	}
 
 	healths := make([]HealthInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))

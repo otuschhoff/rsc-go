@@ -87,9 +87,10 @@ func TestNASFilesetAssignmentsAcrossPages(t *testing.T) {
 		if row.ShareType == "CIFS" {
 			cifs++
 		}
-		if row.EffectiveSLAName == name {
+		switch row.EffectiveSLAName {
+		case name:
 			protected++
-		} else if row.EffectiveSLAName == "DO_NOT_PROTECT" {
+		case "DO_NOT_PROTECT":
 			unprotected++
 		}
 	}
@@ -164,7 +165,7 @@ func TestNASFilesetSourcesRejectIncompleteInventory(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if scenario == "failure" && calls > 1 {
 					w.WriteHeader(http.StatusForbidden)
-					fmt.Fprint(w, `{"error":"denied"}`)
+					_, _ = fmt.Fprint(w, `{"error":"denied"}`)
 					return
 				}
 				page := map[string]any{"hasNextPage": true, "endCursor": "same"}

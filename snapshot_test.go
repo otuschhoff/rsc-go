@@ -18,7 +18,8 @@ func TestKnownBackupTaskchainObservations(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 				writer.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(writer).Encode(map[string]any{"data": map[string]any{"taskchain": map[string]any{
-					"taskchainUuid": id, "state": state, "parentTaskchainId": "", "jobType": "source-job-type", "startTime": "2026-11-03T10:00:00Z", "endTime": "2026-11-03T10:05:00Z", "progressedAt": nil, "currentTaskExecutionAttempts": 2}}})
+					"taskchainUuid": id, "state": state, "parentTaskchainId": "", "jobType": "source-job-type", "startTime": "2026-11-03T10:00:00Z", "endTime": "2026-11-03T10:05:00Z", "progressedAt": nil, "currentTaskExecutionAttempts": 2,
+				}}})
 			}))
 			defer server.Close()
 			read, err := ReadKnownBackupTaskchains(context.Background(), server.Client(), server.URL, BackupTaskchainReadOptions{TaskchainIDs: []string{id}, MaxRequests: 1, MaxDuration: time.Second})
@@ -67,8 +68,10 @@ func TestBackupActivityMonitoringObservations(t *testing.T) {
 		if payload.Variables["after"] != nil {
 			status, series, transferred = "Queued", "00000000-0000-4000-8000-000000000004", 0
 		}
-		row := map[string]any{"activitySeriesId": series, "fid": workload, "clusterUuid": cluster, "lastActivityType": "Backup", "lastActivityStatus": status,
-			"startTime": nil, "lastUpdated": "2026-11-03T10:30:00Z", "lastEventAddedAt": nil, "lastVerifiedAt": nil, "dataTransferred": transferred, "logicalSize": 1024, "attemptNumber": nil, "isPolarisEventSeries": false}
+		row := map[string]any{
+			"activitySeriesId": series, "fid": workload, "clusterUuid": cluster, "lastActivityType": "Backup", "lastActivityStatus": status,
+			"startTime": nil, "lastUpdated": "2026-11-03T10:30:00Z", "lastEventAddedAt": nil, "lastVerifiedAt": nil, "dataTransferred": transferred, "logicalSize": 1024, "attemptNumber": nil, "isPolarisEventSeries": false,
+		}
 		_ = json.NewEncoder(writer).Encode(map[string]any{"data": map[string]any{"activitySeriesConnection": map[string]any{"nodes": []any{row}, "pageInfo": map[string]any{"hasNextPage": status == "Running", "endCursor": "next"}}}})
 	}))
 	defer server.Close()
@@ -77,8 +80,10 @@ func TestBackupActivityMonitoringObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
-	options := BackupActivityReadOptions{Scope: BackupActivityScope{WorkloadIDs: []string{workload}, ClusterIDs: []string{cluster}},
-		Window: BackupActivityWindow{Start: start, End: start.Add(time.Hour), Field: BackupActivityUpdatedTime}, Limits: BackupActivityReadLimits{PageSize: 1, MaxPages: 2, MaxResults: 2, MaxDuration: time.Second}}
+	options := BackupActivityReadOptions{
+		Scope:  BackupActivityScope{WorkloadIDs: []string{workload}, ClusterIDs: []string{cluster}},
+		Window: BackupActivityWindow{Start: start, End: start.Add(time.Hour), Field: BackupActivityUpdatedTime}, Limits: BackupActivityReadLimits{PageSize: 1, MaxPages: 2, MaxResults: 2, MaxDuration: time.Second},
+	}
 	read, err := client.ReadBackupActivityObservations(context.Background(), options)
 	if err != nil || !read.Complete || read.Atomic || len(read.Observations) != 2 || requests != 2 {
 		t.Fatalf("monitoring read incomplete: %v", err)
@@ -135,10 +140,11 @@ func TestWorkloadSnapshotsPagination(t *testing.T) {
 						_, _ = writer.Write([]byte(`{"data":{"snapshotOfASnappableConnection":{"nodes":[{"id":"first"}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}`))
 					} else {
 						var payload struct {
-							Query string `json:"query"`
+							Query     string         `json:"query"`
+							Variables map[string]any `json:"variables"`
 						}
-						if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || !strings.Contains(payload.Query, `after: "next"`) {
-							t.Errorf("missing continuation cursor: %s / %v", payload.Query, err)
+						if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Variables["after"] != "next" {
+							t.Errorf("missing continuation cursor: %#v / %v", payload.Variables, err)
 						}
 						_, _ = writer.Write([]byte(`{"data":{"snapshotOfASnappableConnection":{"nodes":[{"id":"second"}],"pageInfo":{"hasNextPage":false}}}}`))
 					}
@@ -146,16 +152,19 @@ func TestWorkloadSnapshotsPagination(t *testing.T) {
 			}))
 			defer server.Close()
 			nodes, err := FetchSnapshotsForWorkload(context.Background(), server.Client(), server.URL, "workload")
-			if scenario == "valid" {
+			switch scenario {
+			case "valid":
 				if err != nil || len(nodes) != 2 || nodes[1].ID != "second" || requests != 2 {
 					t.Fatalf("pages = %#v / %v", nodes, err)
 				}
-			} else if scenario == "empty" {
+			case "empty":
 				if err != nil || nodes == nil || len(nodes) != 0 {
 					t.Fatalf("empty = %#v / %v", nodes, err)
 				}
-			} else if err == nil || nodes != nil {
-				t.Fatalf("incomplete snapshots = %#v / %v", nodes, err)
+			default:
+				if err == nil || nodes != nil {
+					t.Fatalf("incomplete snapshots = %#v / %v", nodes, err)
+				}
 			}
 		})
 	}
@@ -312,13 +321,14 @@ func TestSnapshotFileManifest(t *testing.T) {
 		if payload.Variables.SnapshotID != `snapshot-"1` || !strings.Contains(payload.Query, "browseSnapshotFileConnection(snapshotFid: $snapshotID") {
 			t.Errorf("unexpected browse request: %+v", payload)
 		}
-		if payload.Variables.Path == "/" && payload.Variables.After == nil {
+		switch {
+		case payload.Variables.Path == "/" && payload.Variables.After == nil:
 			_, _ = writer.Write([]byte(`{"data":{"browseSnapshotFileConnection":{"nodes":[{"absolutePath":"/dir","path":"dir","displayPath":"/dir","filename":"dir","fileMode":"DIRECTORY","size":0,"lastModified":null,"statusMessage":""}],"pageInfo":{"hasNextPage":true,"endCursor":"page-2"}}}}`))
-		} else if payload.Variables.Path == "/" && payload.Variables.After != nil && *payload.Variables.After == "page-2" {
+		case payload.Variables.Path == "/" && payload.Variables.After != nil && *payload.Variables.After == "page-2":
 			_, _ = writer.Write([]byte(`{"data":{"browseSnapshotFileConnection":{"nodes":[{"absolutePath":"/link","path":"link","filename":"link","fileMode":"SYMLINK","size":4,"lastModified":null,"statusMessage":""}],"pageInfo":{"hasNextPage":false}}}}`))
-		} else if payload.Variables.Path == "/dir" {
+		case payload.Variables.Path == "/dir":
 			_, _ = writer.Write([]byte(`{"data":{"browseSnapshotFileConnection":{"nodes":[{"absolutePath":"/dir/file","path":"dir/file","filename":"file","fileMode":"FILE","size":123,"lastModified":"2026-11-03T10:00:00Z","statusMessage":"indexed"}],"pageInfo":{"hasNextPage":false}}}}`))
-		} else {
+		default:
 			t.Errorf("unexpected directory/cursor: %+v", payload.Variables)
 		}
 	}))
@@ -590,7 +600,9 @@ func TestBackupJobRequestsNotReplayed(t *testing.T) {
 
 func TestBackupJobInvalidInputs(t *testing.T) {
 	for _, input := range []StartBackupInput{
-		{}, {WorkloadIDs: []string{""}}, {WorkloadIDs: []string{" workload-1"}},
+		{},
+		{WorkloadIDs: []string{""}},
+		{WorkloadIDs: []string{" workload-1"}},
 		{WorkloadIDs: []string{"workload-1", "WORKLOAD-1"}},
 	} {
 		if _, err := StartBackup(context.Background(), nil, "", input); err == nil || !strings.Contains(err.Error(), "backup initiation") {
@@ -688,7 +700,6 @@ func TestParseRSCTimeframe(t *testing.T) {
 }
 
 func TestParseRSCSnapshotDate(t *testing.T) {
-
 	d, err := ParseSnapshotDate("2026-08-15T02:00:14.000Z")
 	if err != nil || d.Year() != 2026 || d.Month() != 8 || d.Day() != 15 || d.Hour() != 2 || d.Minute() != 0 || d.Second() != 14 {
 		t.Fatalf("parseRSCSnapshotDate RFC3339 = %v, err=%v", d, err)
@@ -1105,11 +1116,16 @@ func TestEnrichRSCSnapshotsQueriesExactWorkload(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		var req struct {
-			Query string `json:"query"`
+			Query     string `json:"query"`
+			Variables struct {
+				Filters struct {
+					ObjectFID []string `json:"objectFid"`
+				} `json:"filters"`
+			} `json:"variables"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if !strings.Contains(req.Query, `objectFid: ["`+workloadID+`"]`) {
-			t.Errorf("activity query does not filter workload ID: %s", req.Query)
+		if len(req.Variables.Filters.ObjectFID) != 1 || req.Variables.Filters.ObjectFID[0] != workloadID {
+			t.Errorf("activity query does not filter workload ID: %+v", req.Variables.Filters)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"data": map[string]any{

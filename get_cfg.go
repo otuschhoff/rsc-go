@@ -3,6 +3,7 @@ package rsc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -276,22 +277,20 @@ func FilterConfigDumpByCluster(dump ConfigDump, clusterName string) ConfigDump {
 		}
 	}
 
-	for _, tm := range dump.TargetMappings {
-		filtered.TargetMappings = append(filtered.TargetMappings, tm)
-	}
+	filtered.TargetMappings = append(filtered.TargetMappings, dump.TargetMappings...)
 
 	return filtered
 }
 
 func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo) []ClusterConfig {
-	healthMap := make(map[string]HealthInfo)
+	healthMap := make(map[string]HealthInfo, len(healths))
 	for _, h := range healths {
 		healthMap[strings.ToLower(h.ClusterName)] = h
 		if h.ClusterID != "" {
 			healthMap[strings.ToLower(h.ClusterID)] = h
 		}
 	}
-	dfMap := make(map[string]DFInfo)
+	dfMap := make(map[string]DFInfo, len(dfs))
 	for _, df := range dfs {
 		dfMap[strings.ToLower(df.ClusterName)] = df
 		if df.ClusterID != "" {
@@ -299,7 +298,7 @@ func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo
 		}
 	}
 
-	var configs []ClusterConfig
+	configs := make([]ClusterConfig, 0, len(infos))
 	for _, info := range infos {
 		cfg := ClusterConfig{
 			ID:         info.ClusterID,
@@ -495,17 +494,17 @@ func ConvertSLASnapshotSchedule(sched SLASnapshotSchedule) *SLAScheduleConfig {
 }
 
 func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]FilesetTemplateConfig, error) {
-	const queryTemplate = `query OpsctlFilesetTemplatesDetailed { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { name } effectiveSlaDomain { name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	const queryTemplate = `query OpsctlFilesetTemplatesDetailed($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { name } effectiveSlaDomain { name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	var templates []FilesetTemplateConfig
 
-	for _, root := range []string{"WINDOWS_HOST_ROOT", "LINUX_HOST_ROOT", "NAS_HOST_ROOT"} {
+	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
-		for {
-			afterValue := "null"
-			if after != nil {
-				afterValue = fmt.Sprintf("%q", *after)
+		seenCursors := make(map[string]bool)
+		for pages := 0; ; pages++ {
+			if pages >= maxBoundedPages {
+				return nil, errors.New("RSC fileset template pagination exceeded page limit")
 			}
-			query := fmt.Sprintf(queryTemplate, root, afterValue)
 			var response struct {
 				Data struct {
 					Filesets struct {
@@ -534,7 +533,7 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 					} `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 				if IsNotFoundError(err) {
 					break
 				}
@@ -573,10 +572,15 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 				})
 				templates = append(templates, t)
 			}
-			if !response.Data.Filesets.PageInfo.HasNextPage || response.Data.Filesets.PageInfo.EndCursor == nil {
+			pageInfo := response.Data.Filesets.PageInfo
+			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 				break
 			}
-			after = response.Data.Filesets.PageInfo.EndCursor
+			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+				return nil, errors.New("RSC fileset template pagination did not advance")
+			}
+			seenCursors[*pageInfo.EndCursor] = true
+			after = pageInfo.EndCursor
 		}
 	}
 
@@ -587,16 +591,15 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 }
 
 func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]NASShareConfig, error) {
-	const queryTemplate = `query OpsctlNASSharesDetailed { nasShares(first: 100, after: %s) { nodes { id name exportPoint hostAddress shareType nasSystem { name } primaryFileset { name } cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } } pageInfo { endCursor hasNextPage } } }`
+	const query = `query OpsctlNASSharesDetailed($after: String) { nasShares(first: 100, after: $after) { nodes { id name exportPoint hostAddress shareType nasSystem { name } primaryFileset { name } cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } } pageInfo { endCursor hasNextPage } } }`
 	var shares []NASShareConfig
 	var after *string
+	seenCursors := make(map[string]bool)
 
-	for {
-		afterValue := "null"
-		if after != nil {
-			afterValue = fmt.Sprintf("%q", *after)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS share detail pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(queryTemplate, afterValue)
 		var response struct {
 			Data struct {
 				NASShares struct {
@@ -619,7 +622,7 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 				} `json:"nasShares"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			if IsNotFoundError(err) {
 				break
 			}
@@ -639,10 +642,15 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 				EffectiveSLA:   s.EffectiveSLA.Name,
 			})
 		}
-		if !response.Data.NASShares.PageInfo.HasNextPage || response.Data.NASShares.PageInfo.EndCursor == nil {
+		pageInfo := response.Data.NASShares.PageInfo
+		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 			break
 		}
-		after = response.Data.NASShares.PageInfo.EndCursor
+		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+			return nil, errors.New("RSC NAS share detail pagination did not advance")
+		}
+		seenCursors[*pageInfo.EndCursor] = true
+		after = pageInfo.EndCursor
 	}
 
 	sort.Slice(shares, func(i, j int) bool {
@@ -726,7 +734,7 @@ func SerializeConfigYAML(dump ConfigDump) ([]byte, error) {
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if err := enc.Encode(dump); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode RSC config YAML: %w", err)
 	}
 	return buf.Bytes(), nil
 }

@@ -2,7 +2,10 @@ package rsc
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path"
 	"regexp"
@@ -12,6 +15,8 @@ import (
 	"sync"
 	"time"
 )
+
+const activityMatchWindow = 30 * time.Minute
 
 type SnapshotRow struct {
 	ID                string        `json:"id"`
@@ -157,18 +162,17 @@ type WorkloadSnapshotTarget struct {
 }
 
 func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, concurrency int) ([]SnapshotRow, error) {
-	const queryTemplatePrimary = `query OpsctlFilesetSnapshots { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
-	const queryTemplateFallback = `query OpsctlFilesetSnapshotsFallback { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	const queryTemplate = `query OpsctlFilesetSnapshots($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 
 	var targets []WorkloadSnapshotTarget
-	for _, root := range []string{"WINDOWS_HOST_ROOT", "LINUX_HOST_ROOT", "NAS_HOST_ROOT"} {
+	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+		query := fmt.Sprintf(queryTemplate, root)
 		var after *string
-		for {
-			afterValue := "null"
-			if after != nil {
-				afterValue = fmt.Sprintf("%q", *after)
+		seenCursors := make(map[string]bool)
+		for pages := 0; ; pages++ {
+			if pages >= maxBoundedPages {
+				return nil, errors.New("RSC fileset snapshot pagination exceeded page limit")
 			}
-			query := fmt.Sprintf(queryTemplatePrimary, root, afterValue)
 			var response struct {
 				Data struct {
 					Filesets struct {
@@ -180,16 +184,12 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 					} `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
-
-				fallbackQuery := fmt.Sprintf(queryTemplateFallback, root, afterValue)
-				if fallbackErr := ExecuteSLAGraphQL(ctx, client, endpoint, fallbackQuery, &response); fallbackErr != nil {
-					if IsNotFoundError(err) || IsNotFoundError(fallbackErr) {
-						logf(ctx, 2, "rsc snapshot: fileset source type %s not found: %v", root, err)
-						break
-					}
-					return nil, err
+			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+				if IsNotFoundError(err) {
+					logf(ctx, "rsc snapshot: fileset source type %s not found: %v", root, err)
+					break
 				}
+				return nil, err
 			}
 
 			for _, template := range response.Data.Filesets.Nodes {
@@ -227,10 +227,15 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 				}
 			}
 
-			if !response.Data.Filesets.PageInfo.HasNextPage || response.Data.Filesets.PageInfo.EndCursor == nil {
+			pageInfo := response.Data.Filesets.PageInfo
+			if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 				break
 			}
-			after = response.Data.Filesets.PageInfo.EndCursor
+			if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+				return nil, errors.New("RSC fileset snapshot pagination did not advance")
+			}
+			seenCursors[*pageInfo.EndCursor] = true
+			after = pageInfo.EndCursor
 		}
 	}
 
@@ -238,23 +243,22 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 	if nasErr == nil && len(nasTargets) > 0 {
 		targets = append(targets, nasTargets...)
 	} else if nasErr != nil {
-		logf(ctx, 2, "rsc snapshot: NAS shares target fetch unavailable: %v", nasErr)
+		logf(ctx, "rsc snapshot: NAS shares target fetch unavailable: %v", nasErr)
 	}
 
-	logf(ctx, 2, "rsc snapshot: querying snapshots for %d workloads (concurrency=%d)", len(targets), concurrency)
+	logf(ctx, "rsc snapshot: querying snapshots for %d workloads (concurrency=%d)", len(targets), concurrency)
 	return QueryWorkloadSnapshotsParallel(ctx, client, endpoint, targets, concurrency)
 }
 
 func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint string) ([]WorkloadSnapshotTarget, error) {
-	const queryTemplate = `query OpsctlNASSharesSnapshots { nasShares(first: 100, after: %s) { nodes { id name exportPoint hostAddress shareType primaryFileset { id name } cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } } pageInfo { endCursor hasNextPage } } }`
+	const query = `query OpsctlNASSharesSnapshots($after: String) { nasShares(first: 100, after: $after) { nodes { id name exportPoint hostAddress shareType primaryFileset { id name } cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } } pageInfo { endCursor hasNextPage } } }`
 	var targets []WorkloadSnapshotTarget
 	var after *string
-	for {
-		afterValue := "null"
-		if after != nil {
-			afterValue = fmt.Sprintf("%q", *after)
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS share snapshot pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(queryTemplate, afterValue)
 		var response struct {
 			Data struct {
 				Shares struct {
@@ -281,7 +285,7 @@ func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint st
 				} `json:"nasShares"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		for _, share := range response.Data.Shares.Nodes {
@@ -301,10 +305,15 @@ func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint st
 				IsNASShare:   true,
 			})
 		}
-		if !response.Data.Shares.PageInfo.HasNextPage || response.Data.Shares.PageInfo.EndCursor == nil {
+		pageInfo := response.Data.Shares.PageInfo
+		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 			break
 		}
-		after = response.Data.Shares.PageInfo.EndCursor
+		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+			return nil, errors.New("RSC NAS share snapshot pagination did not advance")
+		}
+		seenCursors[*pageInfo.EndCursor] = true
+		after = pageInfo.EndCursor
 	}
 	return targets, nil
 }
@@ -324,9 +333,7 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 			break
 		}
 		t := target
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -355,7 +362,7 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 				_, targetHost, targetPath = SplitFilesetPhysicalPath(t.PhysicalPath, t.Includes)
 			}
 
-			var rows []SnapshotRow
+			rows := make([]SnapshotRow, 0, len(snapshotNodes))
 			for _, snapNode := range snapshotNodes {
 				snapDate, _ := ParseSnapshotDate(snapNode.Date)
 				snapSize := GetSnapshotSize(snapNode)
@@ -408,7 +415,7 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 			mu.Lock()
 			allSnapshots = append(allSnapshots, rows...)
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -455,14 +462,15 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 
 	if len(searchTerms) == 0 {
 		workloadIDs := UniqueSnapshotWorkloadIDs(rows)
-		if len(workloadIDs) > 0 {
+		switch {
+		case len(workloadIDs) == 0:
+			searchTerms = append(searchTerms, "")
+		default:
 			activities, err := FetchBackupActivitiesForWorkloads(ctx, client, endpoint, workloadIDs, maxResults, concurrency)
 			if err != nil {
 				return nil, err
 			}
 			allActivities = append(allActivities, activities...)
-		} else {
-			searchTerms = append(searchTerms, "")
 		}
 	}
 
@@ -483,34 +491,36 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 		}
 	}
 
-	logf(ctx, 2, "rsc snapshot: collected %d backup activity series for detailed enrichment", len(allActivities))
+	logf(ctx, "rsc snapshot: collected %d backup activity series for detailed enrichment", len(allActivities))
 
 	for i := range rows {
+		row := &rows[i]
 		var bestAct *ActivitySeriesGQLNode
-		var bestDiff time.Duration = 1 << 62
+		var bestDiff time.Duration = math.MaxInt64
 
 		for j := range allActivities {
 			act := &allActivities[j]
-			if MatchActivityToSnapshot(rows[i], *act) {
-				diff := act.StartTime.Sub(rows[i].Date)
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff < bestDiff {
-					bestDiff = diff
-					bestAct = act
-				}
+			if !MatchActivityToSnapshot(*row, *act) {
+				continue
+			}
+			diff := act.StartTime.Sub(row.Date)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				bestAct = act
 			}
 		}
 
 		if bestAct != nil {
 			if bestAct.LastUpdated.After(bestAct.StartTime) {
-				rows[i].Duration = bestAct.LastUpdated.Sub(bestAct.StartTime)
+				row.Duration = bestAct.LastUpdated.Sub(bestAct.StartTime)
 			}
 			if bestAct.LogicalSize > 0 {
-				rows[i].Size = bestAct.LogicalSize
+				row.Size = bestAct.LogicalSize
 			} else if bestAct.DataTransferred > 0 {
-				rows[i].Size = bestAct.DataTransferred
+				row.Size = bestAct.DataTransferred
 			}
 		}
 	}
@@ -549,9 +559,7 @@ func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client,
 	var firstErr error
 
 	for range concurrency {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for workloadID := range jobs {
 				workloadActivities, err := FetchBackupActivitySeries(ctx, client, endpoint, "", workloadID, maxResults)
 				if err != nil {
@@ -570,7 +578,7 @@ func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client,
 				activities = append(activities, workloadActivities...)
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 
 sendJobs:
@@ -593,24 +601,23 @@ sendJobs:
 }
 
 func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoint, searchTerm, workloadID string, maxResults int) ([]ActivitySeriesGQLNode, error) {
-	const queryTemplate = `query OpsctlBackupActivities { activitySeriesConnection(first: 100, after: %s, filters: {%s}) { nodes { id activitySeriesId objectId objectName objectType startTime lastUpdated lastActivityType lastActivityStatus dataTransferred logicalSize } pageInfo { endCursor hasNextPage } } }`
+	const query = `query OpsctlBackupActivities($after: String, $filters: ActivitySeriesFilter) { activitySeriesConnection(first: 100, after: $after, filters: $filters) { nodes { id activitySeriesId objectId objectName objectType startTime lastUpdated lastActivityType lastActivityStatus dataTransferred logicalSize } pageInfo { endCursor hasNextPage } } }`
 
-	filterParts := []string{"lastActivityType: [BACKUP]"}
-	if strings.TrimSpace(searchTerm) != "" {
-		filterParts = append(filterParts, fmt.Sprintf(`searchTerm: %q`, strings.TrimSpace(searchTerm)))
+	filters := map[string]any{"lastActivityType": []string{"BACKUP"}}
+	if term := strings.TrimSpace(searchTerm); term != "" {
+		filters["searchTerm"] = term
 	}
-	if strings.TrimSpace(workloadID) != "" {
-		filterParts = append(filterParts, fmt.Sprintf(`objectFid: [%q]`, strings.TrimSpace(workloadID)))
+	if id := strings.TrimSpace(workloadID); id != "" {
+		filters["objectFid"] = []string{id}
 	}
 
 	var activities []ActivitySeriesGQLNode
 	var after *string
-	for {
-		afterValue := "null"
-		if after != nil {
-			afterValue = fmt.Sprintf("%q", *after)
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC backup activity pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(queryTemplate, afterValue, strings.Join(filterParts, ", "))
 		var response struct {
 			Data struct {
 				Activities struct {
@@ -622,17 +629,22 @@ func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoin
 				} `json:"activitySeriesConnection"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after, "filters": filters}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		activities = append(activities, response.Data.Activities.Nodes...)
-		if !response.Data.Activities.PageInfo.HasNextPage || response.Data.Activities.PageInfo.EndCursor == nil {
+		pageInfo := response.Data.Activities.PageInfo
+		if !pageInfo.HasNextPage || pageInfo.EndCursor == nil || strings.TrimSpace(*pageInfo.EndCursor) == "" {
 			break
 		}
 		if maxResults > 0 && len(activities) >= maxResults {
 			break
 		}
-		after = response.Data.Activities.PageInfo.EndCursor
+		if len(*pageInfo.EndCursor) > maxCursorBytes || seenCursors[*pageInfo.EndCursor] {
+			return nil, errors.New("RSC backup activity pagination did not advance")
+		}
+		seenCursors[*pageInfo.EndCursor] = true
+		after = pageInfo.EndCursor
 	}
 	return activities, nil
 }
@@ -645,7 +657,7 @@ func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 	if diff < 0 {
 		diff = -diff
 	}
-	if diff > 1800*time.Second {
+	if diff > activityMatchWindow {
 		return false
 	}
 
@@ -674,16 +686,18 @@ func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 }
 
 func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoint, workloadID string) ([]SnapshotGQLNode, error) {
-	const queryTemplate = `query OpsctlSnapshotsForWorkload { snapshotOfASnappableConnection(first: 100, after: %s, workloadId: %q) { nodes { __typename id date expirationDate isOnDemand: isOnDemandSnapshot ... on CdmSnapshot { cloudState slaDomain { id name } localLocations { id name clusterUuid type isActive } archivalLocations { id name clusterUuid type isActive } replicationLocations { id name clusterUuid type isActive } } } pageInfo { endCursor hasNextPage } } }`
+	encodedWorkloadID, err := json.Marshal(workloadID)
+	if err != nil {
+		return nil, fmt.Errorf("marshal RSC workload ID: %w", err)
+	}
+	query := fmt.Sprintf(`query OpsctlSnapshotsForWorkload($after: String) { snapshotOfASnappableConnection(first: 100, after: $after, workloadId: %s) { nodes { __typename id date expirationDate isOnDemand: isOnDemandSnapshot ... on CdmSnapshot { cloudState slaDomain { id name } localLocations { id name clusterUuid type isActive } archivalLocations { id name clusterUuid type isActive } replicationLocations { id name clusterUuid type isActive } } } pageInfo { endCursor hasNextPage } } }`, string(encodedWorkloadID))
 	snapshots := make([]SnapshotGQLNode, 0)
 	var after *string
 	seen := make(map[string]bool)
-	for {
-		afterValue := "null"
-		if after != nil {
-			afterValue = fmt.Sprintf("%q", *after)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC workload snapshot pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(queryTemplate, afterValue, workloadID)
 		var response struct {
 			Data struct {
 				Snapshots *struct {
@@ -695,11 +709,11 @@ func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoin
 				} `json:"snapshotOfASnappableConnection"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		if response.Data.Snapshots == nil || response.Data.Snapshots.Nodes == nil || response.Data.Snapshots.PageInfo == nil || response.Data.Snapshots.PageInfo.HasNextPage == nil {
-			return nil, fmt.Errorf("RSC workload snapshot response is incomplete")
+			return nil, errors.New("RSC workload snapshot response is incomplete")
 		}
 		for _, node := range response.Data.Snapshots.Nodes {
 			node.IsLocal = node.IsLocal || len(node.LocalLocations) > 0
@@ -718,8 +732,8 @@ func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoin
 			break
 		}
 		cursor := response.Data.Snapshots.PageInfo.EndCursor
-		if cursor == nil || *cursor == "" || len(*cursor) > 4096 || seen[*cursor] {
-			return nil, fmt.Errorf("RSC workload snapshot pagination did not advance")
+		if cursor == nil || *cursor == "" || len(*cursor) > maxCursorBytes || seen[*cursor] {
+			return nil, errors.New("RSC workload snapshot pagination did not advance")
 		}
 		seen[*cursor] = true
 		after = cursor
@@ -1047,7 +1061,7 @@ func MatchesSnapshotSearchTerm(row SnapshotRow, term string) bool {
 		if globMatch(pattern, path.Base(row.Path)) {
 			return true
 		}
-		for _, segment := range strings.Split(row.Path, "/") {
+		for segment := range strings.SplitSeq(row.Path, "/") {
 			if segment != "" && globMatch(pattern, segment) {
 				return true
 			}
@@ -1069,7 +1083,7 @@ func FilterSnapshots(
 	storageFilter string,
 	clusterFilter string,
 ) []SnapshotRow {
-	var typePatterns []string
+	typePatterns := make([]string, 0, len(typeFilters))
 	for _, t := range typeFilters {
 		typePatterns = append(typePatterns, normalizeWildcardFilter(t))
 	}

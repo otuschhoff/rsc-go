@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.5.2 - 2026-12-17
+
+- Migrate interpolated GraphQL queries and pagination cursors across cluster,
+  node stats, SLA, fileset, NAS, inventory, and snapshot reads to GraphQL
+  variables (`$after`, `$clusterName`, `$id`, `$filters`) and JSON-encoded
+  literals; add cursor-cycle, cursor-length, and page-limit bounds to legacy
+  paginators.
+- Fix `ShortenText` slice panic and multi-byte UTF-8 truncation, remove the
+  dead no-op `/api/` replace in `NormalizeGraphQLEndpoint`, guard
+  `IsNotFoundError(nil)`, and remove the duplicate fallback query in
+  `FetchSnapshots` that doubled retry attempts.
+- Eliminate hot-path heap allocations by replacing per-call regex compilation
+  in `globMatch` with an iterative wildcard matcher, making `monitoringUUID`
+  zero-allocation, inlining source-type normalization in
+  `FilterSLAPoliciesBySourceTypes`, using `strings.SplitSeq`, and preallocating
+  slices/maps.
+- Centralize shared page/response/cursor/retry constants and bounded HTTP
+  transport wrapping, split `FetchSLAAssignmentsWithNAS` into cohesive helpers,
+  wrap external errors, replace static `fmt.Errorf` calls with `errors.New`,
+  adopt Go 1.26 stdlib idioms (`errors.AsType`, `WaitGroup.Go`,
+  `slices.Contains`), and add customized `golangci-lint` v2 configs with
+  NilAway.
+
 ## v0.5.1 - 2026-11-04
 
 - Add nullable `ObjectName`, `ObjectType` and `SLADomainName` getters to opaque

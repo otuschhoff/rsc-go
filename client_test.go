@@ -77,8 +77,8 @@ func TestServiceAccountInMemoryConcurrentRequests(t *testing.T) {
 			var response struct {
 				Data struct{ OK bool }
 			}
-			if err := client.GraphQL(t.Context(), "query Check { ok }", nil, &response); err != nil || !response.Data.OK {
-				t.Errorf("query failed: %v; response=%+v", err, response)
+			if gqlErr := client.GraphQL(t.Context(), "query Check { ok }", nil, &response); gqlErr != nil || !response.Data.OK {
+				t.Errorf("query failed: %v; response=%+v", gqlErr, response)
 			}
 		})
 	}
@@ -292,8 +292,8 @@ func TestClientGraphQLErrorAndDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.GraphQL(t.Context(), "query Check { ok }", nil, nil); err == nil || !strings.Contains(err.Error(), "fixture permission denied") {
-		t.Fatalf("GraphQL failure was hidden: %v", err)
+	if gqlErr := client.GraphQL(t.Context(), "query Check { ok }", nil, nil); gqlErr == nil || !strings.Contains(gqlErr.Error(), "fixture permission denied") {
+		t.Fatalf("GraphQL failure was hidden: %v", gqlErr)
 	}
 	client, err = NewClient(server.URL+"/slow", server.Client())
 	if err != nil {
@@ -301,7 +301,57 @@ func TestClientGraphQLErrorAndDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if err := client.GraphQL(ctx, "query Check { ok }", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("deadline identity lost: %v", err)
+	if gqlErr := client.GraphQL(ctx, "query Check { ok }", nil, nil); !errors.Is(gqlErr, context.DeadlineExceeded) {
+		t.Fatalf("deadline identity lost: %v", gqlErr)
+	}
+}
+
+func TestGlobMatchEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		value   string
+		want    bool
+	}{
+		{"", "anything", true},
+		{"*", "anything", true},
+		{"**", "", true},
+		{"foo*", "FOOBAR", true},
+		{"*bar", "foobar", true},
+		{"*o*b*", "foobar", true},
+		{"a*b*c", "axxxbyyyc", true},
+		{"a*b*c", "axxxbyyy", false},
+		{"foo[0-9]+.bar", "foo[0-9]+.bar", true},
+		{"foo[0-9]+.bar", "foo1.bar", false},
+		{"  *Prod*  ", "  lab-prod-01  ", true},
+	} {
+		if got := globMatch(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("globMatch(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestShortenTextAndNotFoundEdgeCases(t *testing.T) {
+	if got := ShortenText("abcdef", 0); got != "" {
+		t.Errorf("ShortenText(0) = %q, want empty", got)
+	}
+	if got := ShortenText("abcdef", 2); got != "ab" {
+		t.Errorf("ShortenText(2) = %q, want ab", got)
+	}
+	if got := ShortenText("abcdef", 3); got != "abc" {
+		t.Errorf("ShortenText(3) = %q, want abc", got)
+	}
+	if got := ShortenText("äöüéèê", 5); got != "äö..." {
+		t.Errorf("ShortenText(utf8, 5) = %q, want äö...", got)
+	}
+	if IsNotFoundError(nil) {
+		t.Error("IsNotFoundError(nil) = true, want false")
+	}
+	if !monitoringUUID("01234567-89ab-cdef-0123-456789ABCDEF") {
+		t.Error("monitoringUUID rejected valid UUID")
+	}
+	for _, invalid := range []string{"", "00000000-0000-0000-0000-000000000000", "01234567-89ab-cdef-0123-456789abcdeg", "01234567_89ab-cdef-0123-456789abcdef"} {
+		if monitoringUUID(invalid) {
+			t.Errorf("monitoringUUID(%q) = true, want false", invalid)
+		}
 	}
 }

@@ -2,10 +2,8 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"unicode"
@@ -51,26 +49,12 @@ type inventoryTemplate struct {
 	Descendants *inventoryConnection[inventoryObject] `json:"descendantConnection"`
 }
 
-type inventoryTransport struct{ next http.RoundTripper }
-type inventoryBody struct {
-	io.Reader
-	io.Closer
-}
-
-func (transport inventoryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	response, err := transport.next.RoundTrip(req)
-	if err == nil && response != nil {
-		response.Body = inventoryBody{Reader: io.LimitReader(response.Body, (4<<20)+1), Closer: response.Body}
-	}
-	return response, err
-}
-
 func inventoryID(value string) bool {
 	return value != "" && len(value) <= 128 && utf8.ValidString(value) && !strings.ContainsFunc(value, func(character rune) bool { return unicode.IsSpace(character) || unicode.IsControl(character) })
 }
 
-func inventoryComplete[T any](connection *inventoryConnection[T]) bool {
-	return connection != nil && connection.Nodes != nil && connection.PageInfo != nil && connection.PageInfo.HasNextPage != nil && len(*connection.Nodes) <= 100
+func inventoryComplete[T any](connection *inventoryConnection[T], maxNodes int) bool {
+	return connection != nil && connection.Nodes != nil && connection.PageInfo != nil && connection.PageInfo.HasNextPage != nil && len(*connection.Nodes) <= maxNodes
 }
 
 func (client *Client) FilesetInventory(ctx context.Context, limits InventoryLimits) ([]FilesetInventoryObject, error) {
@@ -78,24 +62,20 @@ func (client *Client) FilesetInventory(ctx context.Context, limits InventoryLimi
 }
 
 func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoint string, limits InventoryLimits) ([]FilesetInventoryObject, error) {
-	if ctx == nil || httpClient == nil || limits.MaxPages < 3 || limits.MaxPages > 30 || limits.MaxObjects < 1 || limits.MaxObjects > 10000 {
+	if ctx == nil || httpClient == nil || limits.MaxPages < 3 || limits.MaxPages > 30 || limits.MaxObjects < 1 || limits.MaxObjects > maxBoundedResults {
 		return nil, ErrIncompleteInventory
 	}
 	if _, exists := ctx.Deadline(); !exists {
 		return nil, ErrIncompleteInventory
 	}
-	bound := *httpClient
-	next := bound.Transport
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	bound.Transport = inventoryTransport{next: next}
-	const queryTemplate = `query RscFilesetInventory { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { id descendantConnection(first: 100) { nodes { id cluster { id } effectiveSlaDomain { id } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	bound := boundedHTTPClient(httpClient)
+	const queryTemplate = `query RscFilesetInventory($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id descendantConnection(first: 100) { nodes { id cluster { id } effectiveSlaDomain { id } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	objects := make([]FilesetInventoryObject, 0)
 	seenObjects, seenTemplates := make(map[string]bool), make(map[string]bool)
 	pages := 0
-	for _, root := range []string{"WINDOWS_HOST_ROOT", "LINUX_HOST_ROOT", "NAS_HOST_ROOT"} {
-		cursor := "null"
+	for _, root := range []string{hostRootWindows, hostRootLinux, hostRootNAS} {
+		query := fmt.Sprintf(queryTemplate, root)
+		var after *string
 		seenCursors := make(map[string]bool)
 		for {
 			if pages >= limits.MaxPages {
@@ -107,16 +87,16 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 					Filesets *inventoryConnection[inventoryTemplate] `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			body, _, err := request(ctx, &bound, endpoint, fmt.Sprintf(queryTemplate, root, cursor), nil, &response, 1)
+			body, _, err := request(ctx, bound, endpoint, query, map[string]any{"after": after}, &response, 1)
 			if err != nil {
 				return nil, err
 			}
-			if len(body) > 4<<20 || response.Data == nil || !inventoryComplete(response.Data.Filesets) {
+			if len(body) > maxResponseBytes || response.Data == nil || !inventoryComplete(response.Data.Filesets, maxPageSize) {
 				return nil, ErrIncompleteInventory
 			}
 			connection := response.Data.Filesets
 			for _, template := range *connection.Nodes {
-				if template == nil || !inventoryID(template.ID) || seenTemplates[template.ID] || !inventoryComplete(template.Descendants) || *template.Descendants.PageInfo.HasNextPage {
+				if template == nil || !inventoryID(template.ID) || seenTemplates[template.ID] || !inventoryComplete(template.Descendants, maxPageSize) || *template.Descendants.PageInfo.HasNextPage {
 					return nil, ErrIncompleteInventory
 				}
 				seenTemplates[template.ID] = true
@@ -140,12 +120,12 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 				break
 			}
 			value := connection.PageInfo.EndCursor
-			if value == nil || strings.TrimSpace(*value) == "" || !utf8.ValidString(*value) || len(*value) > 4096 || seenCursors[*value] {
+			if value == nil || strings.TrimSpace(*value) == "" || !utf8.ValidString(*value) || len(*value) > maxCursorBytes || seenCursors[*value] {
 				return nil, ErrIncompleteInventory
 			}
 			seenCursors[*value] = true
-			encoded, _ := json.Marshal(*value)
-			cursor = string(encoded)
+			cursor := *value
+			after = &cursor
 		}
 	}
 	return objects, nil

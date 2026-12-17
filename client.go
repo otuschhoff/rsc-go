@@ -8,15 +8,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
+	"time"
 
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/graphql"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/log"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/token"
+)
+
+const (
+	defaultPageSize   = 100
+	maxPageSize       = 100
+	maxResponseBytes  = 4 << 20
+	maxCursorBytes    = 4096
+	maxBoundedPages   = 100
+	maxBoundedResults = 10000
+	maxReadDuration   = time.Minute
+	slaRetryAttempts  = 3
+	defaultLogLevel   = 2
+
+	hostRootWindows = "WINDOWS_HOST_ROOT"
+	hostRootLinux   = "LINUX_HOST_ROOT"
+	hostRootNAS     = "NAS_HOST_ROOT"
 )
 
 // Credentials is an in-memory service account. It is never persisted by rsc-go.
@@ -51,12 +68,11 @@ func CheckCredentials(ctx context.Context, client *http.Client, endpoint string)
 	if err == nil {
 		return nil
 	}
-	var responseErr *RequestError
-	if errors.As(err, &responseErr) && (responseErr.StatusCode == http.StatusUnauthorized || responseErr.StatusCode == http.StatusForbidden) {
+	if responseErr, ok := errors.AsType[*RequestError](err); ok &&
+		(responseErr.StatusCode == http.StatusUnauthorized || responseErr.StatusCode == http.StatusForbidden) {
 		return fmt.Errorf("RSC authentication failed: %w", err)
 	}
-	var gqlErr graphql.GQLError
-	if errors.As(err, &gqlErr) {
+	if _, ok := errors.AsType[graphql.GQLError](err); ok {
 		return fmt.Errorf("RSC authentication failed: %w", err)
 	}
 	return fmt.Errorf("RSC connection attempt failed: %w", err)
@@ -69,7 +85,7 @@ func NewClient(endpoint string, httpClient *http.Client) (*Client, error) {
 		return nil, err
 	}
 	if _, err := graphql.NewClientWithHTTPClient(endpoint, httpClient); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("initialize RSC GraphQL client: %w", err)
 	}
 	return &Client{httpClient: httpClient, endpoint: endpoint}, nil
 }
@@ -89,7 +105,7 @@ func NewServiceAccountJSON(content []byte, endpoint string) (*Client, error) {
 func NewServiceAccount(credentials Credentials, endpoint string) (*Client, error) {
 	content, err := json.Marshal(credentials)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode RSC service account: %w", err)
 	}
 	account, err := polaris.ServiceAccountFromText(string(content), false)
 	clear(content)
@@ -210,10 +226,35 @@ func WithRequestOptions(ctx context.Context, options RequestOptions) context.Con
 	return context.WithValue(ctx, requestOptionsKey{}, options)
 }
 
-func logf(ctx context.Context, level int, format string, args ...any) {
+func logf(ctx context.Context, format string, args ...any) {
 	if options, ok := ctx.Value(requestOptionsKey{}).(RequestOptions); ok && options.Logf != nil {
-		options.Logf(level, format, args...)
+		options.Logf(defaultLogLevel, format, args...)
 	}
+}
+
+type boundedTransport struct{ next http.RoundTripper }
+
+type boundedBody struct {
+	io.Reader
+	io.Closer
+}
+
+func (transport boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := transport.next.RoundTrip(req)
+	if err == nil && response != nil {
+		response.Body = boundedBody{Reader: io.LimitReader(response.Body, maxResponseBytes+1), Closer: response.Body}
+	}
+	return response, err
+}
+
+func boundedHTTPClient(client *http.Client) *http.Client {
+	bound := *client
+	next := bound.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	bound.Transport = boundedTransport{next: next}
+	return &bound
 }
 
 type observedTransport struct {
@@ -266,13 +307,13 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 		bound.CheckRedirect = noRedirect
 		sdk, err := graphql.NewClientWithHTTPClient(endpoint, &bound)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("initialize RSC GraphQL client: %w", err)
 		}
-		body, err := sdk.RequestWithoutRetry(ctx, query, variables)
-		if err == nil {
+		body, reqErr := sdk.RequestWithoutRetry(ctx, query, variables)
+		if reqErr == nil {
 			if result != nil {
-				if err := json.Unmarshal(body, result); err != nil {
-					return nil, observed.header, fmt.Errorf("parse RSC GraphQL response: %w", err)
+				if unmarshalErr := json.Unmarshal(body, result); unmarshalErr != nil {
+					return nil, observed.header, fmt.Errorf("parse RSC GraphQL response: %w", unmarshalErr)
 				}
 			}
 			return body, observed.header, nil
@@ -281,14 +322,14 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 			return nil, observed.header, ctx.Err()
 		}
 		if observed.err != nil {
-			err = observed.err
+			reqErr = observed.err
 		}
-		lastErr = &RequestError{StatusCode: observed.status, Err: err}
+		lastErr = &RequestError{StatusCode: observed.status, Err: reqErr}
 		if observed.err == nil && !SLARetryableStatus(observed.status) {
 			return nil, observed.header, lastErr
 		}
 		if attempt < attempts {
-			logf(ctx, 2, "rsc: transient request failure (attempt %d/%d): %v", attempt, attempts, lastErr)
+			logf(ctx, "rsc: transient request failure (attempt %d/%d): %v", attempt, attempts, lastErr)
 		}
 	}
 	return nil, nil, lastErr
@@ -300,8 +341,29 @@ func globMatch(pattern, value string) bool {
 	if pattern == "" || pattern == "*" {
 		return true
 	}
-	expression := strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*")
-	return regexp.MustCompile("^" + expression + "$").MatchString(value)
+	pi, vi := 0, 0
+	starIdx, matchIdx := -1, 0
+	for vi < len(value) {
+		switch {
+		case pi < len(pattern) && pattern[pi] == '*':
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		case pi < len(pattern) && pattern[pi] == value[vi]:
+			pi++
+			vi++
+		case starIdx != -1:
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		default:
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
 }
 
 func normalizeWildcardFilter(value string) string {

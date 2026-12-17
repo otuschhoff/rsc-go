@@ -39,7 +39,10 @@ func FetchNASFilesetSources(ctx context.Context, client *http.Client, endpoint s
 	sources := []NASFilesetSource{}
 	var after *string
 	seen := map[string]bool{}
-	for {
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS fileset source pagination exceeded page limit")
+		}
 		var response struct {
 			Data struct {
 				Shares *struct {
@@ -51,7 +54,7 @@ func FetchNASFilesetSources(ctx context.Context, client *http.Client, endpoint s
 				} `json:"nasShares"`
 			} `json:"data"`
 		}
-		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, 3); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		shares := response.Data.Shares
@@ -63,7 +66,7 @@ func FetchNASFilesetSources(ctx context.Context, client *http.Client, endpoint s
 			return sources, nil
 		}
 		next := shares.Page.EndCursor
-		if strings.TrimSpace(next) == "" || seen[next] || after != nil && next == *after {
+		if strings.TrimSpace(next) == "" || len(next) > maxCursorBytes || seen[next] || (after != nil && next == *after) {
 			return nil, errors.New("RSC NAS fileset source pagination did not advance")
 		}
 		seen[next] = true

@@ -56,7 +56,10 @@ func TestFilesetInventoryPresenceIdentityAndBudgets(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 				writer.Header().Set("Content-Type", "application/json")
 				requests++
-				var body struct{ Query string }
+				var body struct {
+					Query     string         `json:"query"`
+					Variables map[string]any `json:"variables"`
+				}
 				_ = json.NewDecoder(req.Body).Decode(&body)
 				if mode == "large_response" {
 					_, _ = io.WriteString(writer, strings.Repeat(" ", (4<<20)+2))
@@ -74,7 +77,7 @@ func TestFilesetInventoryPresenceIdentityAndBudgets(t *testing.T) {
 					_, _ = io.WriteString(writer, `{"data":{"filesetTemplates":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`)
 					return
 				}
-				next := !strings.Contains(body.Query, `after: "next"`)
+				next := body.Variables["after"] != "next"
 				id := "second"
 				if next || mode == "duplicate" {
 					id = "first"

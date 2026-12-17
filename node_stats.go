@@ -54,21 +54,16 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 		options.MaxPages = 10
 	}
 	if options.MaxSamples == 0 {
-		options.MaxSamples = 10000
+		options.MaxSamples = maxBoundedResults
 	}
-	if options.MaxPages < 1 || options.MaxPages > 10 || options.MaxSamples < 1 || options.MaxSamples > 10000 {
+	if options.MaxPages < 1 || options.MaxPages > 10 || options.MaxSamples < 1 || options.MaxSamples > maxBoundedResults {
 		return nil, ErrIncompleteNodeStats
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
 	defer cancel()
-	bound := *client
-	next := bound.Transport
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	bound.Transport = inventoryTransport{next: next}
+	bound := boundedHTTPClient(client)
 	if options.Start.IsZero() != options.End.IsZero() || (!options.Start.IsZero() && !options.Start.Before(options.End)) {
-		return nil, fmt.Errorf("RSC node statistics require both start and end, with start before end")
+		return nil, errors.New("RSC node statistics require both start and end, with start before end")
 	}
 	switch options.Aggregation {
 	case "", "AVERAGE", "MAX", "UNDEFINED":
@@ -76,6 +71,13 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 		return nil, fmt.Errorf("invalid RSC node statistics aggregation %q", options.Aggregation)
 	}
 	variables := map[string]any{"after": nil, "timeRange": nil, "aggregation": nil, "nodeID": nil}
+	filterVarDecl := ""
+	filterArg := ""
+	if cluster := strings.TrimSpace(clusterName); cluster != "" && cluster != "%" {
+		filterVarDecl = ", $clusterName: String"
+		filterArg = "filter: {name: $clusterName}, "
+		variables["clusterName"] = cluster
+	}
 	if !options.Start.IsZero() {
 		variables["timeRange"] = map[string]string{
 			"start": options.Start.UTC().Format(time.RFC3339Nano),
@@ -92,7 +94,7 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 	if options.IncludeExtended {
 		extended = "diskUtilBasisPoints loadAvg5MinMilli"
 	}
-	query := fmt.Sprintf(`query RSCNodeStats($after: String, $timeRange: TimeRangeInput, $aggregation: NodeStatsAggregationType, $nodeID: String) {
+	query := fmt.Sprintf(`query RSCNodeStats($after: String, $timeRange: TimeRangeInput, $aggregation: NodeStatsAggregationType, $nodeID: String%s) {
 		clusterConnection(%sfirst: 100, after: $after) {
 			nodes { id name clusterNodeStats(timeRange: $timeRange, aggregationType: $aggregation, cdmClusterNodeID: $nodeID) {
 				clusterId nodeId time cpuStat usedMemoryStat iopsReadsPerSecond iopsWritesPerSecond
@@ -100,7 +102,7 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			} }
 			pageInfo { endCursor hasNextPage }
 		}
-	}`, ClusterFilterArgument(clusterName), extended)
+	}`, filterVarDecl, filterArg, extended)
 	var result []ClusterNodeStatsInfo
 	seen := make(map[string]bool)
 	samples := 0
@@ -110,11 +112,11 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			return nil, ErrIncompleteNodeStats
 		}
 		pages++
-		body, _, err := request(ctx, &bound, endpoint, query, variables, nil, 1)
+		body, _, err := request(ctx, bound, endpoint, query, variables, nil, 1)
 		if err != nil {
 			return nil, err
 		}
-		if len(body) > 4<<20 {
+		if len(body) > maxResponseBytes {
 			return nil, ErrIncompleteNodeStats
 		}
 		var response struct {
@@ -143,7 +145,7 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			return nil, ErrIncompleteNodeStats
 		}
 		connection := response.Data.ClusterConnection
-		if connection.Nodes == nil || len(*connection.Nodes) > 100 || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
+		if connection.Nodes == nil || len(*connection.Nodes) > maxPageSize || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
 			return nil, ErrIncompleteNodeStats
 		}
 		for _, cluster := range *connection.Nodes {
@@ -159,14 +161,14 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			break
 		}
 		cursor := connection.PageInfo.EndCursor
-		if cursor == nil || *cursor == "" || len(*cursor) > 4096 || seen[*cursor] {
-			return nil, fmt.Errorf("RSC node statistics pagination did not advance")
+		if cursor == nil || *cursor == "" || len(*cursor) > maxCursorBytes || seen[*cursor] {
+			return nil, errors.New("RSC node statistics pagination did not advance")
 		}
 		seen[*cursor] = true
 		variables["after"] = *cursor
 	}
 	if len(result) == 0 {
-		return nil, fmt.Errorf("RSC node statistics query returned no clusters")
+		return nil, errors.New("RSC node statistics query returned no clusters")
 	}
 	return result, nil
 }

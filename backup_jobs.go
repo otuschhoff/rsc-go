@@ -2,6 +2,7 @@ package rsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -46,13 +47,13 @@ func (client *Client) BackupJobs(ctx context.Context, options BackupJobsOptions)
 
 func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, options BackupJobsOptions) (BackupJobPage, error) {
 	if options.First == 0 {
-		options.First = 100
+		options.First = defaultPageSize
 	}
-	if options.First < 1 || options.First > 100 {
-		return BackupJobPage{}, fmt.Errorf("RSC backup jobs page size must be between 1 and 100")
+	if options.First < 1 || options.First > maxPageSize {
+		return BackupJobPage{}, errors.New("RSC backup jobs page size must be between 1 and 100")
 	}
 	if options.After != nil && strings.TrimSpace(*options.After) == "" {
-		return BackupJobPage{}, fmt.Errorf("RSC backup jobs cursor must not be empty")
+		return BackupJobPage{}, errors.New("RSC backup jobs cursor must not be empty")
 	}
 	filters := map[string]any{"lastActivityType": []string{"BACKUP"}}
 	if options.WorkloadID != "" {
@@ -92,15 +93,15 @@ func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, 
 	}
 	connection := response.Data.Connection
 	if connection == nil || connection.Nodes == nil || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
-		return BackupJobPage{}, fmt.Errorf("RSC backup jobs response is incomplete")
+		return BackupJobPage{}, errors.New("RSC backup jobs response is incomplete")
 	}
 	page := connection.PageInfo
 	if *page.HasNextPage && (page.EndCursor == nil || *page.EndCursor == "" || (options.After != nil && *page.EndCursor == *options.After)) {
-		return BackupJobPage{}, fmt.Errorf("RSC backup jobs pagination did not advance")
+		return BackupJobPage{}, errors.New("RSC backup jobs pagination did not advance")
 	}
 	for _, job := range connection.Nodes {
 		if strings.TrimSpace(job.ActivitySeriesID) == "" || strings.TrimSpace(job.ClusterID) == "" || strings.TrimSpace(job.WorkloadID) == "" {
-			return BackupJobPage{}, fmt.Errorf("RSC backup job response is missing activity, cluster, or workload identity")
+			return BackupJobPage{}, errors.New("RSC backup job response is missing activity, cluster, or workload identity")
 		}
 	}
 	return BackupJobPage{Jobs: connection.Nodes, EndCursor: page.EndCursor, HasNextPage: *page.HasNextPage}, nil
@@ -132,12 +133,12 @@ func (client *Client) StartBackup(ctx context.Context, input StartBackupInput) (
 
 func StartBackup(ctx context.Context, client *http.Client, endpoint string, input StartBackupInput) (StartBackupResult, error) {
 	if len(input.WorkloadIDs) == 0 {
-		return StartBackupResult{}, fmt.Errorf("RSC backup initiation requires at least one workload ID")
+		return StartBackupResult{}, errors.New("RSC backup initiation requires at least one workload ID")
 	}
 	pending := make(map[string]bool, len(input.WorkloadIDs))
 	for _, id := range input.WorkloadIDs {
 		if strings.TrimSpace(id) == "" || id != strings.TrimSpace(id) || pending[strings.ToLower(id)] {
-			return StartBackupResult{}, fmt.Errorf("RSC backup initiation requires nonempty, unique workload IDs without surrounding whitespace")
+			return StartBackupResult{}, errors.New("RSC backup initiation requires nonempty, unique workload IDs without surrounding whitespace")
 		}
 		pending[strings.ToLower(id)] = true
 	}
@@ -156,23 +157,23 @@ func StartBackup(ctx context.Context, client *http.Client, endpoint string, inpu
 		return StartBackupResult{}, err
 	}
 	if response.Data.Result == nil {
-		return StartBackupResult{}, fmt.Errorf("RSC backup initiation response is missing its result; outcome is unknown")
+		return StartBackupResult{}, errors.New("RSC backup initiation response is missing its result; outcome is unknown")
 	}
 	result := *response.Data.Result
 	if result.Taskchains == nil || result.Errors == nil {
-		return result, fmt.Errorf("RSC backup initiation response is incomplete; outcome may be partial")
+		return result, errors.New("RSC backup initiation response is incomplete; outcome may be partial")
 	}
 	for _, task := range result.Taskchains {
 		key := strings.ToLower(task.WorkloadID)
 		if !pending[key] || strings.TrimSpace(task.TaskchainID) == "" {
-			return result, fmt.Errorf("RSC backup initiation returned an invalid taskchain result; outcome may be partial")
+			return result, errors.New("RSC backup initiation returned an invalid taskchain result; outcome may be partial")
 		}
 		delete(pending, key)
 	}
 	for _, failure := range result.Errors {
 		key := strings.ToLower(failure.WorkloadID)
 		if !pending[key] || strings.TrimSpace(failure.Error) == "" {
-			return result, fmt.Errorf("RSC backup initiation returned an invalid workload error; outcome may be partial")
+			return result, errors.New("RSC backup initiation returned an invalid workload error; outcome may be partial")
 		}
 		delete(pending, key)
 	}
@@ -196,7 +197,7 @@ func (client *Client) CancelBackup(ctx context.Context, input CancelBackupInput)
 
 func CancelBackup(ctx context.Context, client *http.Client, endpoint string, input CancelBackupInput) (bool, error) {
 	if strings.TrimSpace(input.ActivitySeriesID) == "" || strings.TrimSpace(input.ClusterID) == "" {
-		return false, fmt.Errorf("RSC backup cancellation requires activity series and cluster IDs")
+		return false, errors.New("RSC backup cancellation requires activity series and cluster IDs")
 	}
 	const query = `mutation RSCCancelBackup($input: CancelActivitySeriesInput!) { cancelActivitySeries(input: $input) }`
 	var response struct {
@@ -208,7 +209,7 @@ func CancelBackup(ctx context.Context, client *http.Client, endpoint string, inp
 		return false, err
 	}
 	if response.Data.Accepted == nil || !*response.Data.Accepted {
-		return false, fmt.Errorf("RSC did not acknowledge activity series cancellation")
+		return false, errors.New("RSC did not acknowledge activity series cancellation")
 	}
 	return true, nil
 }
@@ -219,7 +220,7 @@ func (client *Client) CancelBackupTaskchain(ctx context.Context, taskchainID str
 
 func CancelBackupTaskchain(ctx context.Context, client *http.Client, endpoint, taskchainID string) (bool, error) {
 	if strings.TrimSpace(taskchainID) == "" {
-		return false, fmt.Errorf("RSC backup taskchain cancellation requires a taskchain ID")
+		return false, errors.New("RSC backup taskchain cancellation requires a taskchain ID")
 	}
 	const query = `mutation RSCCancelBackupTaskchain($taskchainId: String!) { cancelTaskchain(taskchainId: $taskchainId) { success } }`
 	var response struct {
@@ -233,7 +234,7 @@ func CancelBackupTaskchain(ctx context.Context, client *http.Client, endpoint, t
 		return false, err
 	}
 	if response.Data.Result == nil || response.Data.Result.Success == nil || !*response.Data.Result.Success {
-		return false, fmt.Errorf("RSC did not acknowledge taskchain cancellation")
+		return false, errors.New("RSC did not acknowledge taskchain cancellation")
 	}
 	return true, nil
 }

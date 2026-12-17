@@ -3,6 +3,7 @@ package rsc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -156,14 +157,14 @@ func FormatDuration(duration int, unit string) string {
 }
 
 func FetchSLADetail(ctx context.Context, client *http.Client, endpoint, id string) (SLADetail, error) {
-	query := fmt.Sprintf(`query OpsctlSLAShow { slaDomain(id: %q) { id name version __typename ... on GlobalSlaReply { description isDefault isRetentionLockedSla retentionLockMode objectTypes ownerOrg { id name } baseFrequency { duration unit } snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } localRetentionLimit { duration unit } backupWindows { durationInHours startTimeAttributes { hour minute } } firstFullBackupWindows { durationInHours startTimeAttributes { hour minute } } archivalSpecs { threshold thresholdUnit frequencies storageSetting { id name groupType targetType } archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } replicationSpecsV2 { retentionDuration { duration unit } cluster { id name version } targetMapping { id name } awsTarget { accountId accountName region } azureTarget { region } } } ... on ClusterSlaDomain { cdmId cluster { id name version } ownerOrg { id name } isRetentionLockedSla retentionLockMode baseFrequency { duration unit } snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } localRetentionLimit { duration unit } backupWindows { durationInHours startTimeAttributes { hour minute } } firstFullBackupWindows { durationInHours startTimeAttributes { hour minute } } archivalSpec { archivalLocationName archivalLocationId threshold thresholdUnit archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } archivalSpecs { archivalLocationName archivalLocationId threshold thresholdUnit frequencies archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } replicationSpecsV2 { retentionDuration { duration unit } cluster { id name version } targetMapping { id name } awsTarget { accountId accountName region } azureTarget { region } } } } }`, id)
+	const query = `query OpsctlSLAShow($id: UUID!) { slaDomain(id: $id) { id name version __typename ... on GlobalSlaReply { description isDefault isRetentionLockedSla retentionLockMode objectTypes ownerOrg { id name } baseFrequency { duration unit } snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } localRetentionLimit { duration unit } backupWindows { durationInHours startTimeAttributes { hour minute } } firstFullBackupWindows { durationInHours startTimeAttributes { hour minute } } archivalSpecs { threshold thresholdUnit frequencies storageSetting { id name groupType targetType } archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } replicationSpecsV2 { retentionDuration { duration unit } cluster { id name version } targetMapping { id name } awsTarget { accountId accountName region } azureTarget { region } } } ... on ClusterSlaDomain { cdmId cluster { id name version } ownerOrg { id name } isRetentionLockedSla retentionLockMode baseFrequency { duration unit } snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } localRetentionLimit { duration unit } backupWindows { durationInHours startTimeAttributes { hour minute } } firstFullBackupWindows { durationInHours startTimeAttributes { hour minute } } archivalSpec { archivalLocationName archivalLocationId threshold thresholdUnit archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } archivalSpecs { archivalLocationName archivalLocationId threshold thresholdUnit frequencies archivalTieringSpec { coldStorageClass shouldTierExistingSnapshots minAccessibleDurationInSeconds isInstantTieringEnabled } } replicationSpecsV2 { retentionDuration { duration unit } cluster { id name version } targetMapping { id name } awsTarget { accountId accountName region } azureTarget { region } } } } }`
 	var response struct {
 		Data struct {
 			SLADomain *SLADetail `json:"slaDomain"`
 		} `json:"data"`
 		Errors []GraphQLError `json:"errors"`
 	}
-	if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+	if _, _, err := request(ctx, client, endpoint, query, map[string]any{"id": id}, &response, slaRetryAttempts); err != nil {
 		return SLADetail{}, err
 	}
 	if response.Data.SLADomain == nil {
@@ -173,7 +174,7 @@ func FetchSLADetail(ctx context.Context, client *http.Client, endpoint, id strin
 }
 
 func ExecuteSLAGraphQL(ctx context.Context, client *http.Client, endpoint, query string, result any) error {
-	_, _, err := request(ctx, client, endpoint, query, nil, result, 3)
+	_, _, err := request(ctx, client, endpoint, query, nil, result, slaRetryAttempts)
 	return err
 }
 
@@ -200,21 +201,52 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 			return nil, err
 		}
 	}
-	const queryTemplate = `query OpsctlSLAAssignments { filesetTemplates(hostRoot: %s, first: 100, after: %s) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
-	var assignments []SLAAssignment
+
+	assignments, err := fetchSLAFilesetAssignments(ctx, client, endpoint, slaID)
+	if err != nil {
+		return nil, err
+	}
+
+	protected, err := fetchSLAProtectedObjectAssignments(ctx, client, endpoint, slaID)
+	if err != nil {
+		return nil, err
+	}
+	assignments = append(assignments, protected...)
+
 	nasSources := make(map[string]NASSourceMatch)
-	for _, root := range []string{"WINDOWS_HOST_ROOT", "LINUX_HOST_ROOT"} {
-		var cursor string
-		for {
-			after := "null"
-			if cursor != "" {
-				cursorBytes, err := json.Marshal(cursor)
-				if err != nil {
-					return nil, fmt.Errorf("marshal RSC fileset cursor: %w", err)
-				}
-				after = string(cursorBytes)
+	assignments = appendNASFilesetAssignments(assignments, nasSources, sources, slaID, slaName)
+
+	assignments, err = appendSLANASObjectAssignments(ctx, client, endpoint, assignments, slaID, slaName)
+	if err != nil {
+		return nil, err
+	}
+
+	for index := range assignments {
+		if assignments[index].Host != "" || !strings.EqualFold(assignments[index].Kind, "NAS_FILESET") {
+			continue
+		}
+		if source, ok := LookupNASSource(nasSources, NASSourceLookupKeys(assignments[index])); ok {
+			assignments[index].Host = source.HostAddress
+			assignments[index].ShareType = source.ShareType
+			if assignments[index].Path == "" {
+				assignments[index].Path = source.ExportPoint
 			}
-			query := fmt.Sprintf(queryTemplate, root, after)
+		}
+	}
+	return assignments, nil
+}
+
+func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
+	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
+	var assignments []SLAAssignment
+	for _, root := range []string{hostRootWindows, hostRootLinux} {
+		query := fmt.Sprintf(queryTemplate, root)
+		var after *string
+		seenCursors := make(map[string]bool)
+		for pages := 0; ; pages++ {
+			if pages >= maxBoundedPages {
+				return nil, errors.New("RSC SLA fileset assignment pagination exceeded page limit")
+			}
 			var response struct {
 				Data struct {
 					FilesetTemplates struct {
@@ -262,9 +294,9 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 					} `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 				if IsNotFoundError(err) {
-					logf(ctx, 2, "rsc sla: fileset source type %s not found: %v", root, err)
+					logf(ctx, "rsc sla: fileset source type %s not found: %v", root, err)
 					break
 				}
 				return nil, err
@@ -289,40 +321,56 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 						cluster = template.Cluster.Name
 					}
 					paths := make([]string, 0, len(instance.PhysicalPath))
-					for _, path := range instance.PhysicalPath {
-						if name := strings.TrimSpace(path.Name); name != "" {
+					for _, p := range instance.PhysicalPath {
+						if name := strings.TrimSpace(p.Name); name != "" {
 							paths = append(paths, name)
 						}
 					}
 					if len(paths) == 0 {
 						paths = append(paths, template.Includes...)
 					}
-					assignments = append(assignments, SLAAssignment{Kind: root, Template: template.Name, Instance: instance.Name, Path: strings.Join(paths, ", "), ShareType: root, Cluster: cluster, SLAID: effectiveSLA.ID, SLAName: effectiveSLA.Name, ConfiguredSLAName: instance.ConfiguredSLA.Name, EffectiveSLAName: effectiveSLA.Name})
+					assignments = append(assignments, SLAAssignment{
+						Kind:              root,
+						Template:          template.Name,
+						Instance:          instance.Name,
+						Path:              strings.Join(paths, ", "),
+						ShareType:         root,
+						Cluster:           cluster,
+						SLAID:             effectiveSLA.ID,
+						SLAName:           effectiveSLA.Name,
+						ConfiguredSLAName: instance.ConfiguredSLA.Name,
+						EffectiveSLAName:  effectiveSLA.Name,
+					})
 				}
 			}
-			if !response.Data.FilesetTemplates.PageInfo.HasNextPage || response.Data.FilesetTemplates.PageInfo.EndCursor == "" {
+			pageInfo := response.Data.FilesetTemplates.PageInfo
+			if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
 				break
 			}
-			cursor = response.Data.FilesetTemplates.PageInfo.EndCursor
+			if len(pageInfo.EndCursor) > maxCursorBytes || seenCursors[pageInfo.EndCursor] {
+				return nil, errors.New("RSC SLA fileset assignment pagination did not advance")
+			}
+			seenCursors[pageInfo.EndCursor] = true
+			next := pageInfo.EndCursor
+			after = &next
 		}
 	}
+	return assignments, nil
+}
 
+func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
 	slaIDs, err := json.Marshal([]string{slaID})
 	if err != nil {
 		return nil, fmt.Errorf("marshal RSC SLA ID: %w", err)
 	}
-	const protectedObjectsQueryTemplate = `query OpsctlRSCProtectedObjects { protectedObjectsConnection(slaIds: %s, first: 100, after: %s) { nodes { id name objectType effectiveSlaFidOpt effectiveSlaOpt isArchived isUnprotected cluster { name } } pageInfo { endCursor hasNextPage } } }`
-	var protectedCursor string
-	for {
-		after := "null"
-		if protectedCursor != "" {
-			cursorBytes, err := json.Marshal(protectedCursor)
-			if err != nil {
-				return nil, fmt.Errorf("marshal RSC protected-object cursor: %w", err)
-			}
-			after = string(cursorBytes)
+	query := fmt.Sprintf(`query OpsctlRSCProtectedObjects($after: String) { protectedObjectsConnection(slaIds: %s, first: 100, after: $after) { nodes { id name objectType effectiveSlaFidOpt effectiveSlaOpt isArchived isUnprotected cluster { name } } pageInfo { endCursor hasNextPage } } }`, string(slaIDs))
+	var assignments []SLAAssignment
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC SLA protected objects pagination exceeded page limit")
 		}
-		query := fmt.Sprintf(protectedObjectsQueryTemplate, string(slaIDs), after)
 		var response struct {
 			Data struct {
 				ProtectedObjects struct {
@@ -345,40 +393,49 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 				} `json:"protectedObjectsConnection"`
 			} `json:"data"`
 		}
-		if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			if IsNotFoundError(err) {
-				logf(ctx, 2, "rsc sla: protected objects unavailable: %v", err)
+				logf(ctx, "rsc sla: protected objects unavailable: %v", err)
 				break
 			}
 			return nil, err
 		}
 		for _, object := range response.Data.ProtectedObjects.Nodes {
 			kind := strings.ToUpper(object.ObjectType)
-			if kind == "NAS_FILESET" || kind == "NAS_HOST_ROOT" || strings.HasPrefix(kind, "NAS_SHARE/") {
+			if kind == "NAS_FILESET" || kind == hostRootNAS || strings.HasPrefix(kind, "NAS_SHARE/") {
 				continue
 			}
 			if object.IsArchived || object.IsUnprotected || object.EffectiveSLAID != slaID {
 				continue
 			}
-			path := strings.TrimSpace(object.ID)
-			if strings.Contains(strings.ToUpper(object.ObjectType), "NAS") {
-				path = strings.TrimSpace(object.Name)
+			objectPath := strings.TrimSpace(object.ID)
+			if strings.Contains(kind, "NAS") {
+				objectPath = strings.TrimSpace(object.Name)
 			}
 			assignments = append(assignments, SLAAssignment{
 				Kind:     strings.TrimSpace(object.ObjectType),
 				Instance: strings.TrimSpace(object.Name),
-				Path:     path,
+				Path:     objectPath,
 				Cluster:  strings.TrimSpace(object.Cluster.Name),
 				SLAID:    strings.TrimSpace(object.EffectiveSLAID),
 				SLAName:  strings.TrimSpace(object.EffectiveSLA),
 			})
 		}
-		if !response.Data.ProtectedObjects.PageInfo.HasNextPage || response.Data.ProtectedObjects.PageInfo.EndCursor == "" {
+		pageInfo := response.Data.ProtectedObjects.PageInfo
+		if !pageInfo.HasNextPage || pageInfo.EndCursor == "" {
 			break
 		}
-		protectedCursor = response.Data.ProtectedObjects.PageInfo.EndCursor
+		if len(pageInfo.EndCursor) > maxCursorBytes || seenCursors[pageInfo.EndCursor] {
+			return nil, errors.New("RSC SLA protected objects pagination did not advance")
+		}
+		seenCursors[pageInfo.EndCursor] = true
+		next := pageInfo.EndCursor
+		after = &next
 	}
+	return assignments, nil
+}
 
+func appendNASFilesetAssignments(assignments []SLAAssignment, nasSources map[string]NASSourceMatch, sources []NASFilesetSource, slaID, slaName string) []SLAAssignment {
 	for _, share := range sources {
 		source := NASSource{
 			Name:        strings.TrimSpace(share.Name),
@@ -417,7 +474,10 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 			EffectiveSLAName:  effective,
 		})
 	}
+	return assignments
+}
 
+func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, endpoint string, assignments []SLAAssignment, slaID, slaName string) ([]SLAAssignment, error) {
 	const nasObjectQuery = `query OpsctlSLANASObjects { nasSystems(first: 100) { nodes { name id vendorType shareCount namespaceCount cluster { name } effectiveSlaDomain { id name } } } nasNamespaces(first: 100) { nodes { name id vendorType cluster { name } effectiveSlaDomain { id name } } } }`
 	var nasObjectResponse struct {
 		Data struct {
@@ -447,7 +507,7 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 	}
 	if err := ExecuteSLAGraphQL(ctx, client, endpoint, nasObjectQuery, &nasObjectResponse); err != nil {
 		if IsNotFoundError(err) {
-			logf(ctx, 2, "rsc sla: NAS systems or namespaces unavailable: %v", err)
+			logf(ctx, "rsc sla: NAS systems or namespaces unavailable: %v", err)
 			return assignments, nil
 		}
 		return nil, err
@@ -478,18 +538,6 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 				SLAName:          strings.TrimSpace(namespace.EffectiveSLA.Name),
 				EffectiveSLAName: strings.TrimSpace(namespace.EffectiveSLA.Name),
 			})
-		}
-	}
-	for index := range assignments {
-		if assignments[index].Host != "" || !strings.EqualFold(assignments[index].Kind, "NAS_FILESET") {
-			continue
-		}
-		if source, ok := LookupNASSource(nasSources, NASSourceLookupKeys(assignments[index])); ok {
-			assignments[index].Host = source.HostAddress
-			assignments[index].ShareType = source.ShareType
-			if assignments[index].Path == "" {
-				assignments[index].Path = source.ExportPoint
-			}
 		}
 	}
 	return assignments, nil
@@ -531,6 +579,9 @@ func MatchesSLAReference(referenceID, referenceName, slaID, slaName string) bool
 }
 
 func IsNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "not found") || strings.Contains(message, "does not exist") || strings.Contains(message, "could not find")
 }
