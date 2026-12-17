@@ -127,15 +127,24 @@ func NewServiceAccount(credentials Credentials, endpoint string) (*Client, error
 	if err := ValidateEndpoint(account.TokenURL()); err != nil {
 		return nil, fmt.Errorf("invalid RSC token endpoint: %w", err)
 	}
+	baseTransport := http.DefaultTransport
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := transport.Clone()
+		cloned.MaxIdleConns = maxWorkerConcurrency
+		cloned.MaxIdleConnsPerHost = maxWorkerConcurrency
+		cloned.MaxConnsPerHost = maxWorkerConcurrency
+		baseTransport = cloned
+	}
 	tokenClient := &http.Client{
 		Timeout:       maxReadDuration,
+		Transport:     baseTransport,
 		CheckRedirect: noRedirect,
 	}
 	source := token.NewServiceAccountSourceWithLogger(tokenClient, account.TokenURL(),
 		account.ClientID, account.ClientSecret, log.DiscardLogger{})
 	client := &http.Client{
 		Timeout:       maxReadDuration,
-		Transport:     token.NewRoundTripper(http.DefaultTransport, source),
+		Transport:     token.NewRoundTripper(baseTransport, source),
 		CheckRedirect: noRedirect,
 	}
 	return NewClient(endpoint, client)
@@ -251,13 +260,13 @@ type boundedBody struct {
 }
 
 func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label string) (*string, bool, error) {
-	if !hasNext || cursor == nil || strings.TrimSpace(*cursor) == "" {
+	if !hasNext {
 		return nil, false, nil
 	}
-	next := *cursor
-	if len(next) > maxCursorBytes || seen[next] {
+	if cursor == nil || strings.TrimSpace(*cursor) == "" || len(*cursor) > maxCursorBytes || seen[*cursor] {
 		return nil, false, fmt.Errorf("RSC %s pagination did not advance", label)
 	}
+	next := *cursor
 	seen[next] = true
 	return &next, true, nil
 }
@@ -295,15 +304,15 @@ type observedTransport struct {
 }
 
 func (transport *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
 	if transport.userAgent != "" {
+		req = req.Clone(req.Context())
 		req.Header.Set("User-Agent", transport.userAgent)
 	}
 	response, err := transport.next.RoundTrip(req)
 	transport.err = err
 	if response != nil {
 		transport.status = response.StatusCode
-		transport.header = response.Header.Clone()
+		transport.header = response.Header
 		if response.Body != nil {
 			response.Body = boundedBody{Reader: io.LimitReader(response.Body, maxResponseBytes+1), Closer: response.Body}
 		}

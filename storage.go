@@ -2,8 +2,6 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,11 +24,6 @@ func derefInt64(ptr *int64) int64 {
 
 func FetchTargetMappings(ctx context.Context, client *http.Client, endpoint string) ([]TargetMappingInfo, error) {
 	const query = `query OpsctlTargetMappings { allTargetMappings { name id targetType targets { id name } } }`
-	body, _, err := request(ctx, client, endpoint, query, nil, nil, 1)
-	if err != nil {
-		return nil, err
-	}
-
 	var response struct {
 		Data struct {
 			TargetMappings []struct {
@@ -44,8 +37,8 @@ func FetchTargetMappings(ctx context.Context, client *http.Client, endpoint stri
 			} `json:"allTargetMappings"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, fmt.Errorf("parse target mappings response: %w", err)
+	if _, _, err := request(ctx, client, endpoint, query, nil, &response, 1); err != nil {
+		return nil, err
 	}
 
 	results := make([]TargetMappingInfo, 0, len(response.Data.TargetMappings))

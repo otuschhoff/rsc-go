@@ -247,23 +247,23 @@ func fetchFilesetSnapshotTargetsForRoot(ctx context.Context, client *http.Client
 }
 
 func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, concurrency int) ([]SnapshotRow, error) {
-	var targets []WorkloadSnapshotTarget
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		rows, err := fetchFilesetSnapshotTargetsForRoot(ctx, client, endpoint, root)
-		if err != nil {
-			return nil, err
+	discoveryRoots := []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS, "NAS_SHARES"}
+	targets, err := runBoundedWorkers(ctx, discoveryRoots, min(clampConcurrency(concurrency, 4), len(discoveryRoots)), func(ctx context.Context, root string) ([]WorkloadSnapshotTarget, error) {
+		if root != "NAS_SHARES" {
+			return fetchFilesetSnapshotTargetsForRoot(ctx, client, endpoint, root)
 		}
-		targets = append(targets, rows...)
-	}
-
-	nasTargets, nasErr := FetchNASSharesTargets(ctx, client, endpoint)
-	if nasErr == nil && len(nasTargets) > 0 {
-		targets = append(targets, nasTargets...)
-	} else if nasErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		nasTargets, nasErr := FetchNASSharesTargets(ctx, client, endpoint)
+		if nasErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			logEvent(ctx, slog.LevelDebug, "rsc snapshot NAS shares target fetch unavailable", slog.Any("error", nasErr))
+			return nil, nil
 		}
-		logEvent(ctx, slog.LevelDebug, "rsc snapshot NAS shares target fetch unavailable", slog.Any("error", nasErr))
+		return nasTargets, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	logEvent(ctx, slog.LevelDebug, "rsc snapshot querying workload snapshots", slog.Int("workloads", len(targets)), slog.Int("concurrency", concurrency))

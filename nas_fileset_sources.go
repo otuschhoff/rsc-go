@@ -62,15 +62,14 @@ func FetchNASFilesetSources(ctx context.Context, client *http.Client, endpoint s
 			return nil, errors.New("RSC NAS fileset source response is incomplete")
 		}
 		sources = append(sources, (*shares.Nodes)...)
-		if !*shares.Page.HasNextPage {
+		next, more, err := advanceCursor(seen, *shares.Page.HasNextPage, &shares.Page.EndCursor, "NAS fileset source")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			return sources, nil
 		}
-		next := shares.Page.EndCursor
-		if strings.TrimSpace(next) == "" || len(next) > maxCursorBytes || seen[next] || (after != nil && next == *after) {
-			return nil, errors.New("RSC NAS fileset source pagination did not advance")
-		}
-		seen[next] = true
-		after = &next
+		after = next
 	}
 }
 

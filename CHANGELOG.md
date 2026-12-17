@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.4 - 2026-12-17
+
+- Clone `http.DefaultTransport` in `NewServiceAccount` and size `MaxIdleConns`, `MaxIdleConnsPerHost`, and `MaxConnsPerHost` to `maxWorkerConcurrency` (64) for concurrent connection pooling without mutating the process-global transport.
+- Reduce per-request heap allocations in `observedTransport.RoundTrip` by cloning `*http.Request` only when `UserAgent` is set and avoiding unnecessary `response.Header.Clone()`.
+- Parallelize the 4 independent snapshot target discovery scans (`WINDOWS_HOST_ROOT`, `LINUX_HOST_ROOT`, `NAS_HOST_ROOT`, `nasShares`) in `FetchSnapshots` via `runBoundedWorkers`.
+- Fail closed in `advanceCursor` when `hasNextPage` is true with a missing or empty cursor, reuse `advanceCursor` in `FetchNASFilesetSources`, and pass `&response` directly to `request` in `FetchTargetMappings`.
+
 ## v0.6.3 - 2026-12-17
 
 - Coalesce duplicate `WorkloadID` targets in `QueryWorkloadSnapshotsParallel` so each unique workload's snapshots are fetched once and mapped onto all matching targets.
