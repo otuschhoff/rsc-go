@@ -437,3 +437,21 @@ func TestCompareFoldAndResponseSizeCap(t *testing.T) {
 		t.Fatalf("oversize legacy response error = %v, want errResponseTooLarge", err)
 	}
 }
+
+func TestRetryDelayHonorsRetryAfterAndBoundsJitter(t *testing.T) {
+	header := http.Header{"Retry-After": []string{"2"}}
+	if got := retryDelay(1, header); got != 2*time.Second {
+		t.Fatalf("retryDelay(Retry-After=2) = %v, want 2s", got)
+	}
+	capped := http.Header{"Retry-After": []string{"600"}}
+	if got := retryDelay(1, capped); got != retryMaxDelay {
+		t.Fatalf("retryDelay(Retry-After=600) = %v, want %v", got, retryMaxDelay)
+	}
+	for range 20 {
+		got := retryDelay(2, nil)
+		base := retryBaseDelay * 2
+		if got < base || got > base+base/2 {
+			t.Fatalf("retryDelay(2, nil) = %v, want within [%v, %v]", got, base, base+base/2)
+		}
+	}
+}

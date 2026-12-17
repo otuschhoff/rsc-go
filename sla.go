@@ -484,41 +484,15 @@ func appendNASFilesetAssignments(assignments []SLAAssignment, nasSources map[str
 }
 
 func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, endpoint string, assignments []SLAAssignment, slaID, slaName string) ([]SLAAssignment, error) {
-	const nasObjectQuery = `query OpsctlSLANASObjects { nasSystems(first: 100) { nodes { name id vendorType shareCount namespaceCount cluster { name } effectiveSlaDomain { id name } } } nasNamespaces(first: 100) { nodes { name id vendorType cluster { name } effectiveSlaDomain { id name } } } }`
-	var nasObjectResponse struct {
-		Data struct {
-			NASSystems struct {
-				Nodes []struct {
-					Name           string `json:"name"`
-					VendorType     string `json:"vendorType"`
-					ShareCount     int    `json:"shareCount"`
-					NamespaceCount int    `json:"namespaceCount"`
-					Cluster        struct {
-						Name string `json:"name"`
-					} `json:"cluster"`
-					EffectiveSLA struct{ ID, Name string } `json:"effectiveSlaDomain"`
-				} `json:"nodes"`
-			} `json:"nasSystems"`
-			NASNamespaces struct {
-				Nodes []struct {
-					Name       string `json:"name"`
-					VendorType string `json:"vendorType"`
-					Cluster    struct {
-						Name string `json:"name"`
-					} `json:"cluster"`
-					EffectiveSLA struct{ ID, Name string } `json:"effectiveSlaDomain"`
-				} `json:"nodes"`
-			} `json:"nasNamespaces"`
-		} `json:"data"`
-	}
-	if err := executeSLAGraphQL(ctx, client, endpoint, nasObjectQuery, &nasObjectResponse); err != nil {
-		if IsNotFoundError(err) {
-			logEvent(ctx, slog.LevelDebug, "rsc sla NAS systems or namespaces unavailable", slog.Any("error", err))
-			return assignments, nil
-		}
+	systems, err := fetchAllNASSystems(ctx, client, endpoint)
+	if err != nil {
 		return nil, err
 	}
-	for _, system := range nasObjectResponse.Data.NASSystems.Nodes {
+	namespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	for _, system := range systems {
 		if MatchesSLAReference(system.EffectiveSLA.ID, system.EffectiveSLA.Name, slaID, slaName) {
 			assignments = append(assignments, SLAAssignment{
 				Kind:             "NAS_SYSTEM/" + strings.TrimSpace(system.VendorType),
@@ -532,7 +506,7 @@ func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, end
 			})
 		}
 	}
-	for _, namespace := range nasObjectResponse.Data.NASNamespaces.Nodes {
+	for _, namespace := range namespaces {
 		if MatchesSLAReference(namespace.EffectiveSLA.ID, namespace.EffectiveSLA.Name, slaID, slaName) {
 			assignments = append(assignments, SLAAssignment{
 				Kind:             "NAS_NAMESPACE/" + strings.TrimSpace(namespace.VendorType),

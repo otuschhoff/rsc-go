@@ -152,6 +152,10 @@ type GraphQLResponse struct {
 				Name    string `json:"name"`
 				Version string `json:"version"`
 			} `json:"nodes"`
+			PageInfo struct {
+				EndCursor   *string `json:"endCursor"`
+				HasNextPage bool    `json:"hasNextPage"`
+			} `json:"pageInfo"`
 		} `json:"clusterConnection"`
 	} `json:"data"`
 	Errors     []GraphQLError `json:"errors"`
@@ -202,40 +206,52 @@ func NormalizeGraphQLEndpoint(base string) string {
 func clusterNameFilter(cluster string) (string, string, map[string]any) {
 	clusterName := strings.TrimSpace(cluster)
 	if clusterName == "" || clusterName == "%" {
-		return "", "", nil
+		return "($after: String)", "", map[string]any{}
 	}
-	return "($clusterName: String)", "filter: {name: $clusterName}, ", map[string]any{"clusterName": clusterName}
+	return "($clusterName: String, $after: String)", "filter: {name: $clusterName}, ", map[string]any{"clusterName": clusterName}
 }
 
 func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]ClusterInfo, error) {
 	varDecl, filterArg, variables := clusterNameFilter(clusterName)
-	query := fmt.Sprintf(`query OpsctlRSCInfo%s { clusterConnection(%sfirst: 100) { nodes { id name version } } }`, varDecl, filterArg)
-	body, headers, err := request(ctx, client, endpoint, query, variables, nil, 1)
-	if err != nil {
-		return nil, err
-	}
+	query := fmt.Sprintf(`query OpsctlRSCInfo%s { clusterConnection(%sfirst: 100, after: $after) { nodes { id name version } pageInfo { endCursor hasNextPage } } }`, varDecl, filterArg)
+	var infos []ClusterInfo
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC cluster info pagination exceeded page limit")
+		}
+		variables["after"] = after
+		var gqlResp GraphQLResponse
+		_, headers, err := request(ctx, client, endpoint, query, variables, &gqlResp, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(gqlResp.Errors) > 0 {
+			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
+		}
 
-	var gqlResp GraphQLResponse
-	if err := json.Unmarshal(body, &gqlResp); err != nil {
-		return nil, fmt.Errorf("parse RSC GraphQL response: %w", err)
+		apiVersion := ExtractAPIVersion(headers, gqlResp.Extensions)
+		for _, node := range gqlResp.Data.ClusterConnection.Nodes {
+			infos = append(infos, ClusterInfo{
+				ClusterID:       strings.TrimSpace(node.ID),
+				ClusterName:     strings.TrimSpace(node.Name),
+				SoftwareVersion: strings.TrimSpace(node.Version),
+				APIVersion:      apiVersion,
+			})
+		}
+		pageInfo := gqlResp.Data.ClusterConnection.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "cluster info")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			break
+		}
+		after = next
 	}
-	if len(gqlResp.Errors) > 0 {
-		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
-	}
-
-	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
+	if len(infos) == 0 {
 		return nil, fmt.Errorf("%w: RSC GraphQL response did not include any clusters", ErrIncompleteCluster)
-	}
-
-	apiVersion := ExtractAPIVersion(headers, gqlResp.Extensions)
-	infos := make([]ClusterInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
-	for _, node := range gqlResp.Data.ClusterConnection.Nodes {
-		infos = append(infos, ClusterInfo{
-			ClusterID:       strings.TrimSpace(node.ID),
-			ClusterName:     strings.TrimSpace(node.Name),
-			SoftwareVersion: strings.TrimSpace(node.Version),
-			APIVersion:      apiVersion,
-		})
 	}
 	return infos, nil
 }
@@ -505,59 +521,82 @@ func ShortenText(value string, maximum int) string {
 	return string(runes[:maximum-3]) + "..."
 }
 
-func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]DFInfo, error) {
-	varDecl, filterArg, variables := clusterNameFilter(clusterName)
-	query := fmt.Sprintf(`query OpsctlRSCDF%s { clusterConnection(%sfirst: 100) { nodes { id name metric { totalCapacity availableCapacity usedCapacity snapshotCapacity liveMountCapacity miscellaneousCapacity pendingSnapshotCapacity cdpCapacity ingestedSnapshotStorage physicalSnapshotStorage ingestedArchivalStorage physicalArchivalStorage averageDailyGrowth immutabilityOverhead lastUpdateTime } } } rcvAccountEntitlement { backupEntitlement { capacity bundle tier redundancy } archiveEntitlement { capacity bundle tier redundancy } entitlements { entitlement { capacity bundle tier redundancy } usedCapacity } } }`, varDecl, filterArg)
-	body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
-	if err != nil {
-		return nil, err
-	}
+type dfGQLResponse struct {
+	Data struct {
+		ClusterConnection struct {
+			Nodes []struct {
+				ID     string   `json:"id"`
+				Name   string   `json:"name"`
+				Metric DFMetric `json:"metric"`
+			} `json:"nodes"`
+			PageInfo struct {
+				EndCursor   *string `json:"endCursor"`
+				HasNextPage bool    `json:"hasNextPage"`
+			} `json:"pageInfo"`
+		} `json:"clusterConnection"`
+		RCVAccountEntitlement struct {
+			BackupEntitlement  DFEntitlement `json:"backupEntitlement"`
+			ArchiveEntitlement DFEntitlement `json:"archiveEntitlement"`
+			Entitlements       []struct {
+				Entitlement  DFEntitlement `json:"entitlement"`
+				UsedCapacity *float64      `json:"usedCapacity"`
+			} `json:"entitlements"`
+		} `json:"rcvAccountEntitlement"`
+	} `json:"data"`
+	Errors []GraphQLError `json:"errors"`
+}
 
-	var gqlResp struct {
-		Data struct {
-			ClusterConnection struct {
-				Nodes []struct {
-					ID     string   `json:"id"`
-					Name   string   `json:"name"`
-					Metric DFMetric `json:"metric"`
-				} `json:"nodes"`
-			} `json:"clusterConnection"`
-			RCVAccountEntitlement struct {
-				BackupEntitlement  DFEntitlement `json:"backupEntitlement"`
-				ArchiveEntitlement DFEntitlement `json:"archiveEntitlement"`
-				Entitlements       []struct {
-					Entitlement  DFEntitlement `json:"entitlement"`
-					UsedCapacity *float64      `json:"usedCapacity"`
-				} `json:"entitlements"`
-			} `json:"rcvAccountEntitlement"`
-		} `json:"data"`
-		Errors []GraphQLError `json:"errors"`
+func appendDFPage(dst []DFInfo, gqlResp *dfGQLResponse) []DFInfo {
+	entitlements := make([]DFEntitlement, 0, len(gqlResp.Data.RCVAccountEntitlement.Entitlements))
+	for _, entitlement := range gqlResp.Data.RCVAccountEntitlement.Entitlements {
+		usage := entitlement.Entitlement
+		usage.UsedCapacity = entitlement.UsedCapacity
+		entitlements = append(entitlements, usage)
 	}
-	if err := json.Unmarshal(body, &gqlResp); err != nil {
-		return nil, fmt.Errorf("parse RSC df response: %w", err)
-	}
-	if len(gqlResp.Errors) > 0 {
-		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
-	}
-	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
-		return nil, fmt.Errorf("%w: RSC df query returned no clusters", ErrIncompleteCluster)
-	}
-
-	dfs := make([]DFInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
 	for _, cluster := range gqlResp.Data.ClusterConnection.Nodes {
-		df := DFInfo{
+		dst = append(dst, DFInfo{
 			ClusterID:          strings.TrimSpace(cluster.ID),
 			ClusterName:        strings.TrimSpace(cluster.Name),
 			Metric:             cluster.Metric,
 			BackupEntitlement:  gqlResp.Data.RCVAccountEntitlement.BackupEntitlement,
 			ArchiveEntitlement: gqlResp.Data.RCVAccountEntitlement.ArchiveEntitlement,
+			Entitlements:       append([]DFEntitlement(nil), entitlements...),
+		})
+	}
+	return dst
+}
+
+func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]DFInfo, error) {
+	varDecl, filterArg, variables := clusterNameFilter(clusterName)
+	query := fmt.Sprintf(`query OpsctlRSCDF%s { clusterConnection(%sfirst: 100, after: $after) { nodes { id name metric { totalCapacity availableCapacity usedCapacity snapshotCapacity liveMountCapacity miscellaneousCapacity pendingSnapshotCapacity cdpCapacity ingestedSnapshotStorage physicalSnapshotStorage ingestedArchivalStorage physicalArchivalStorage averageDailyGrowth immutabilityOverhead lastUpdateTime } } pageInfo { endCursor hasNextPage } } rcvAccountEntitlement { backupEntitlement { capacity bundle tier redundancy } archiveEntitlement { capacity bundle tier redundancy } entitlements { entitlement { capacity bundle tier redundancy } usedCapacity } } }`, varDecl, filterArg)
+	var dfs []DFInfo
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC df pagination exceeded page limit")
 		}
-		for _, entitlement := range gqlResp.Data.RCVAccountEntitlement.Entitlements {
-			usage := entitlement.Entitlement
-			usage.UsedCapacity = entitlement.UsedCapacity
-			df.Entitlements = append(df.Entitlements, usage)
+		variables["after"] = after
+		var gqlResp dfGQLResponse
+		if _, _, err := request(ctx, client, endpoint, query, variables, &gqlResp, 1); err != nil {
+			return nil, err
 		}
-		dfs = append(dfs, df)
+		if len(gqlResp.Errors) > 0 {
+			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
+		}
+		dfs = appendDFPage(dfs, &gqlResp)
+		pageInfo := gqlResp.Data.ClusterConnection.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "df")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			break
+		}
+		after = next
+	}
+	if len(dfs) == 0 {
+		return nil, fmt.Errorf("%w: RSC df query returned no clusters", ErrIncompleteCluster)
 	}
 	return dfs, nil
 }
@@ -583,106 +622,152 @@ func summarizeHardwareHealth(entries []healthHardwareGQL) string {
 	return strings.Join(parts, "; ")
 }
 
+type healthClusterGQLNode struct {
+	ID                              string `json:"id"`
+	Name                            string `json:"name"`
+	Status                          string `json:"status"`
+	SubStatus                       string `json:"subStatus"`
+	PassesConnectivityCheck         bool   `json:"passesConnectivityCheck"`
+	GlobalManagerConnectivityStatus struct {
+		URLs []string `json:"urls"`
+	} `json:"globalManagerConnectivityStatus"`
+	ClusterNodeConnection struct {
+		Nodes []struct {
+			ID              string              `json:"id"`
+			Hostname        string              `json:"hostname"`
+			IPAddress       string              `json:"ipAddress"`
+			Status          string              `json:"status"`
+			SubStatus       string              `json:"subStatus"`
+			PlatformType    string              `json:"platformType"`
+			Role            string              `json:"role"`
+			HardwareHealth  []healthHardwareGQL `json:"hardwareHealth"`
+			NeedsInspection bool                `json:"needsInspection"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool `json:"hasNextPage"`
+		} `json:"pageInfo"`
+	} `json:"clusterNodeConnection"`
+	ClusterDiskConnection struct {
+		Nodes []struct {
+			ID         string `json:"diskId"`
+			NodeID     string `json:"nodeId"`
+			Status     string `json:"status"`
+			Path       string `json:"path"`
+			RaidStatus string `json:"raidStatus"`
+			RaidType   string `json:"raidType"`
+			DiskMode   string `json:"diskMode"`
+			DiskType   string `json:"diskType"`
+		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool `json:"hasNextPage"`
+		} `json:"pageInfo"`
+	} `json:"clusterDiskConnection"`
+}
+
+func decodeClusterHealthNode(cluster healthClusterGQLNode) (HealthInfo, error) {
+	if cluster.ClusterNodeConnection.PageInfo.HasNextPage {
+		return HealthInfo{}, fmt.Errorf("%w: RSC health node list for cluster %q is truncated", ErrIncompleteCluster, strings.TrimSpace(cluster.Name))
+	}
+	if cluster.ClusterDiskConnection.PageInfo.HasNextPage {
+		return HealthInfo{}, fmt.Errorf("%w: RSC health disk list for cluster %q is truncated", ErrIncompleteCluster, strings.TrimSpace(cluster.Name))
+	}
+	connectivity := "DISCONNECTED"
+	if cluster.PassesConnectivityCheck {
+		connectivity = "CONNECTED"
+	}
+	health := HealthInfo{
+		ClusterID:     strings.TrimSpace(cluster.ID),
+		ClusterName:   strings.TrimSpace(cluster.Name),
+		OverallStatus: strings.TrimSpace(cluster.Status),
+		Connectivity:  connectivity,
+		Nodes:         make([]HealthNode, 0, len(cluster.ClusterNodeConnection.Nodes)),
+		Disks:         make([]HealthDisk, 0, len(cluster.ClusterDiskConnection.Nodes)),
+	}
+	for _, node := range cluster.ClusterNodeConnection.Nodes {
+		health.Nodes = append(health.Nodes, HealthNode{
+			ID:              strings.TrimSpace(node.ID),
+			Hostname:        strings.TrimSpace(node.Hostname),
+			IPAddress:       strings.TrimSpace(node.IPAddress),
+			Status:          strings.TrimSpace(node.Status),
+			SubStatus:       strings.TrimSpace(node.SubStatus),
+			Classification:  strings.ToLower(strings.TrimSpace(node.PlatformType)),
+			Role:            strings.TrimSpace(node.Role),
+			HardwareHealth:  summarizeHardwareHealth(node.HardwareHealth),
+			NeedsInspection: node.NeedsInspection,
+		})
+	}
+	for _, disk := range cluster.ClusterDiskConnection.Nodes {
+		health.Disks = append(health.Disks, HealthDisk{
+			ID:         strings.TrimSpace(disk.ID),
+			NodeID:     strings.TrimSpace(disk.NodeID),
+			Status:     strings.TrimSpace(disk.Status),
+			Path:       strings.TrimSpace(disk.Path),
+			RaidStatus: strings.TrimSpace(disk.RaidStatus),
+			RaidType:   strings.TrimSpace(disk.RaidType),
+			DiskMode:   strings.TrimSpace(disk.DiskMode),
+			DiskType:   strings.TrimSpace(disk.DiskType),
+		})
+	}
+	return health, nil
+}
+
+func appendClusterHealthNodes(dst []HealthInfo, nodes []healthClusterGQLNode) ([]HealthInfo, error) {
+	for _, cluster := range nodes {
+		health, err := decodeClusterHealthNode(cluster)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, health)
+	}
+	return dst, nil
+}
+
 func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]HealthInfo, error) {
 	varDecl, filterArg, variables := clusterNameFilter(clusterName)
-	query := fmt.Sprintf(`query OpsctlRSCHealth%s { clusterConnection(%sfirst: 100) { nodes { id name status subStatus passesConnectivityCheck clusterNodeConnection(first: 100) { nodes { id hostname ipAddress status subStatus platformType role hardwareHealth { isHealthy message policyName } needsInspection } } clusterDiskConnection(first: 100) { nodes { diskId nodeId status path raidStatus raidType diskMode diskType } } } } }`, varDecl, filterArg)
-	body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
-	if err != nil {
-		return nil, err
+	query := fmt.Sprintf(`query OpsctlRSCHealth%s { clusterConnection(%sfirst: 100, after: $after) { nodes { id name status subStatus passesConnectivityCheck clusterNodeConnection(first: 100) { nodes { id hostname ipAddress status subStatus platformType role hardwareHealth { isHealthy message policyName } needsInspection } pageInfo { hasNextPage } } clusterDiskConnection(first: 100) { nodes { diskId nodeId status path raidStatus raidType diskMode diskType } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`, varDecl, filterArg)
+	var healths []HealthInfo
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC health pagination exceeded page limit")
+		}
+		variables["after"] = after
+		var gqlResp struct {
+			Data struct {
+				ClusterConnection struct {
+					Nodes    []healthClusterGQLNode `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"clusterConnection"`
+			} `json:"data"`
+			Errors []GraphQLError `json:"errors"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, variables, &gqlResp, 1); err != nil {
+			return nil, err
+		}
+		if len(gqlResp.Errors) > 0 {
+			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
+		}
+		var err error
+		healths, err = appendClusterHealthNodes(healths, gqlResp.Data.ClusterConnection.Nodes)
+		if err != nil {
+			return nil, err
+		}
+		pageInfo := gqlResp.Data.ClusterConnection.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "health")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			break
+		}
+		after = next
 	}
-
-	var gqlResp struct {
-		Data struct {
-			ClusterConnection struct {
-				Nodes []struct {
-					ID                              string `json:"id"`
-					Name                            string `json:"name"`
-					Status                          string `json:"status"`
-					SubStatus                       string `json:"subStatus"`
-					PassesConnectivityCheck         bool   `json:"passesConnectivityCheck"`
-					GlobalManagerConnectivityStatus struct {
-						URLs []string `json:"urls"`
-					} `json:"globalManagerConnectivityStatus"`
-					ClusterNodeConnection struct {
-						Nodes []struct {
-							ID              string              `json:"id"`
-							Hostname        string              `json:"hostname"`
-							IPAddress       string              `json:"ipAddress"`
-							Status          string              `json:"status"`
-							SubStatus       string              `json:"subStatus"`
-							PlatformType    string              `json:"platformType"`
-							Role            string              `json:"role"`
-							HardwareHealth  []healthHardwareGQL `json:"hardwareHealth"`
-							NeedsInspection bool                `json:"needsInspection"`
-						} `json:"nodes"`
-					} `json:"clusterNodeConnection"`
-					ClusterDiskConnection struct {
-						Nodes []struct {
-							ID         string `json:"diskId"`
-							NodeID     string `json:"nodeId"`
-							Status     string `json:"status"`
-							Path       string `json:"path"`
-							RaidStatus string `json:"raidStatus"`
-							RaidType   string `json:"raidType"`
-							DiskMode   string `json:"diskMode"`
-							DiskType   string `json:"diskType"`
-						} `json:"nodes"`
-					} `json:"clusterDiskConnection"`
-				} `json:"nodes"`
-			} `json:"clusterConnection"`
-		} `json:"data"`
-		Errors []GraphQLError `json:"errors"`
-	}
-	if err := json.Unmarshal(body, &gqlResp); err != nil {
-		return nil, fmt.Errorf("parse RSC health response: %w", err)
-	}
-	if len(gqlResp.Errors) > 0 {
-		return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
-	}
-	if len(gqlResp.Data.ClusterConnection.Nodes) == 0 {
+	if len(healths) == 0 {
 		return nil, fmt.Errorf("%w: RSC health query returned no clusters", ErrIncompleteCluster)
-	}
-
-	healths := make([]HealthInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
-	for _, cluster := range gqlResp.Data.ClusterConnection.Nodes {
-		connectivity := "DISCONNECTED"
-		if cluster.PassesConnectivityCheck {
-			connectivity = "CONNECTED"
-		}
-		health := HealthInfo{
-			ClusterID:     strings.TrimSpace(cluster.ID),
-			ClusterName:   strings.TrimSpace(cluster.Name),
-			OverallStatus: strings.TrimSpace(cluster.Status),
-			Connectivity:  connectivity,
-			Nodes:         make([]HealthNode, 0, len(cluster.ClusterNodeConnection.Nodes)),
-			Disks:         make([]HealthDisk, 0, len(cluster.ClusterDiskConnection.Nodes)),
-		}
-		for _, node := range cluster.ClusterNodeConnection.Nodes {
-			health.Nodes = append(health.Nodes, HealthNode{
-				ID:              strings.TrimSpace(node.ID),
-				Hostname:        strings.TrimSpace(node.Hostname),
-				IPAddress:       strings.TrimSpace(node.IPAddress),
-				Status:          strings.TrimSpace(node.Status),
-				SubStatus:       strings.TrimSpace(node.SubStatus),
-				Classification:  strings.ToLower(strings.TrimSpace(node.PlatformType)),
-				Role:            strings.TrimSpace(node.Role),
-				HardwareHealth:  summarizeHardwareHealth(node.HardwareHealth),
-				NeedsInspection: node.NeedsInspection,
-			})
-		}
-		for _, disk := range cluster.ClusterDiskConnection.Nodes {
-			health.Disks = append(health.Disks, HealthDisk{
-				ID:         strings.TrimSpace(disk.ID),
-				NodeID:     strings.TrimSpace(disk.NodeID),
-				Status:     strings.TrimSpace(disk.Status),
-				Path:       strings.TrimSpace(disk.Path),
-				RaidStatus: strings.TrimSpace(disk.RaidStatus),
-				RaidType:   strings.TrimSpace(disk.RaidType),
-				DiskMode:   strings.TrimSpace(disk.DiskMode),
-				DiskType:   strings.TrimSpace(disk.DiskType),
-			})
-		}
-		healths = append(healths, health)
 	}
 	return healths, nil
 }

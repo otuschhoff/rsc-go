@@ -378,3 +378,15 @@ func TestNormalizeRSCDiskMedia(t *testing.T) {
 		t.Fatalf("expected empty media to normalize to UNKNOWN, got %q", got)
 	}
 }
+
+func TestFetchHealthsForClusterFailsOnTruncatedDisks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"clusterConnection":{"nodes":[{"id":"c1","name":"lab","status":"OK","passesConnectivityCheck":true,"clusterNodeConnection":{"nodes":[],"pageInfo":{"hasNextPage":false}},"clusterDiskConnection":{"nodes":[],"pageInfo":{"hasNextPage":true}}}],"pageInfo":{"hasNextPage":false}}}}`)
+	}))
+	defer server.Close()
+	_, err := FetchHealthsForCluster(t.Context(), server.Client(), server.URL, "")
+	if err == nil || !strings.Contains(err.Error(), "disk list") {
+		t.Fatalf("expected truncated disk error, got %v", err)
+	}
+}

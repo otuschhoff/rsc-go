@@ -851,6 +851,22 @@ func TestSortRSCSnapshots(t *testing.T) {
 	}
 }
 
+func TestApplyBestActivityToSnapshotBinarySearchWindow(t *testing.T) {
+	base := time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
+	activities := []ActivitySeriesGQLNode{
+		{WorkloadID: "w1", StartTime: base.Add(-2 * time.Hour), LastUpdated: base.Add(-2*time.Hour + time.Minute), LogicalSize: 100},
+		{WorkloadID: "w1", StartTime: base.Add(-10 * time.Minute), LastUpdated: base.Add(-8 * time.Minute), LogicalSize: 200},
+		{WorkloadID: "w1", StartTime: base.Add(3 * time.Minute), LastUpdated: base.Add(6 * time.Minute), LogicalSize: 300},
+		{WorkloadID: "w1", StartTime: base.Add(2 * time.Hour), LastUpdated: base.Add(2*time.Hour + time.Minute), LogicalSize: 400},
+	}
+	indexed := indexBackupActivities(activities)
+	row := SnapshotRow{WorkloadID: "w1", Date: base}
+	applyBestActivityToSnapshot(&row, indexed)
+	if row.Size != 300 || row.Duration != 3*time.Minute {
+		t.Fatalf("got size=%d duration=%v, want 300/3m", row.Size, row.Duration)
+	}
+}
+
 func TestFetchRSCSnapshotsGraphQL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

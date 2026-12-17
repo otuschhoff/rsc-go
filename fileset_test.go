@@ -116,7 +116,9 @@ func TestFetchFilesetsForSLAFetchesNASSourcesOnce(t *testing.T) {
 		case strings.Contains(payload.Query, "protectedObjectsConnection"):
 			_, _ = w.Write([]byte(`{"data":{"protectedObjectsConnection":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(payload.Query, "nasSystems"):
-			_, _ = w.Write([]byte(`{"data":{"nasSystems":{"nodes":[]},"nasNamespaces":{"nodes":[]}}}`))
+			_, _ = w.Write([]byte(`{"data":{"nasSystems":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(payload.Query, "nasNamespaces"):
+			_, _ = w.Write([]byte(`{"data":{"nasNamespaces":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		default:
 			http.Error(w, "unexpected query: "+payload.Query, http.StatusBadRequest)
 		}

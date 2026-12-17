@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.2 - 2026-12-17
+
+- Replace unbounded per-target goroutine fan-out in `QueryWorkloadSnapshotsParallel` and duplicate worker loops in `FetchBackupActivitiesForWorkloads` with a shared bounded worker pool (`runBoundedWorkers`) that cancels remaining work on first error.
+- Optimize `EnrichSnapshotsWithBackupActivities` from $O(R \times A)$ to $O((R + A)\log A)$ by sorting activities once by `StartTime`, pre-lowercasing match fields, and binary-searching each snapshot's match window.
+- Add cursor pagination to `FetchClusterInfosForCluster`, `FetchDFsForCluster`, `FetchHealthsForCluster`, `nasSystems`, and `nasNamespaces` (shared by `FetchNASObjectsDetailed` and `appendSLANASObjectAssignments`), and fail closed when `descendantConnection`, `clusterNodeConnection`, or `clusterDiskConnection` reports truncated pages.
+- Honor numeric `Retry-After` headers (capped at 5s) and add bounded jitter to transient retry backoff in `client.go`.
+- Replace two-pass monitoring JSON unmarshaling with single-pass typed `decodeMonitoringPage` in `backup_monitoring.go` and update stale pre-extraction doc comments in `get_cfg.go`.
+
 ## v0.6.1 - 2026-12-17
 
 - Avoid repeated `FetchNASFilesetSources` inventory refetches in `FetchFilesetsForSLA`: collect matching SLA policies first, skip NAS inventory when no policy matches, and fetch NAS sources once before calling `FetchSLAAssignmentsWithNAS` per matched policy.

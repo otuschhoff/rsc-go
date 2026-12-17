@@ -410,42 +410,49 @@ func clampConcurrency(value, fallback int) int {
 	return value
 }
 
-func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
-	sem := make(chan struct{}, clampConcurrency(concurrency, 10))
+func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int, fn func(context.Context, In) ([]Out, error)) ([]Out, error) {
+	if len(items) == 0 {
+		return nil, ctx.Err()
+	}
+	workers = min(workers, len(items))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan In)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	var errOnce sync.Once
+	var results []Out
 	var firstErr error
-	var allSnapshots []SnapshotRow
 
-	runTarget := func(t WorkloadSnapshotTarget) {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-ctx.Done():
-			return
-		}
-		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, t.WorkloadID)
-		if err != nil {
-			mu.Lock()
-			if firstErr == nil {
-				firstErr = err
+	worker := func() {
+		for item := range jobs {
+			out, err := fn(ctx, item)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				continue
 			}
+			mu.Lock()
+			results = append(results, out...)
 			mu.Unlock()
-			return
 		}
-		rows := buildWorkloadSnapshotRows(ctx, t, snapshotNodes)
-		mu.Lock()
-		allSnapshots = append(allSnapshots, rows...)
-		mu.Unlock()
+	}
+	for range workers {
+		wg.Go(worker)
 	}
 
-	for _, target := range targets {
-		if ctx.Err() != nil {
-			break
+dispatch:
+	for _, item := range items {
+		select {
+		case jobs <- item:
+		case <-ctx.Done():
+			break dispatch
 		}
-		t := target
-		wg.Go(func() { runTarget(t) })
 	}
+	close(jobs)
 	wg.Wait()
 	if firstErr != nil {
 		return nil, firstErr
@@ -453,7 +460,17 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return allSnapshots, nil
+	return results, nil
+}
+
+func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
+	return runBoundedWorkers(ctx, targets, clampConcurrency(concurrency, 10), func(ctx context.Context, target WorkloadSnapshotTarget) ([]SnapshotRow, error) {
+		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, target.WorkloadID)
+		if err != nil {
+			return nil, err
+		}
+		return buildWorkloadSnapshotRows(ctx, target, snapshotNodes), nil
+	})
 }
 
 type ActivitySeriesGQLNode struct {
@@ -499,21 +516,76 @@ func appendUniqueActivities(dst []ActivitySeriesGQLNode, seen map[string]struct{
 	return dst
 }
 
-func applyBestActivityToSnapshot(row *SnapshotRow, activities []ActivitySeriesGQLNode) {
-	var bestAct *ActivitySeriesGQLNode
-	var bestDiff time.Duration = math.MaxInt64
-	for j := range activities {
-		act := &activities[j]
-		if !MatchActivityToSnapshot(*row, *act) {
+type indexedActivity struct {
+	activity        ActivitySeriesGQLNode
+	objectIDLower   string
+	objectNameLower string
+}
+
+func indexBackupActivities(activities []ActivitySeriesGQLNode) []indexedActivity {
+	indexed := make([]indexedActivity, 0, len(activities))
+	for _, act := range activities {
+		if act.StartTime.IsZero() {
 			continue
 		}
-		diff := act.StartTime.Sub(row.Date)
+		indexed = append(indexed, indexedActivity{
+			activity:        act,
+			objectIDLower:   strings.ToLower(act.ObjectID),
+			objectNameLower: strings.ToLower(act.ObjectName),
+		})
+	}
+	slices.SortFunc(indexed, func(a, b indexedActivity) int {
+		return a.activity.StartTime.Compare(b.activity.StartTime)
+	})
+	return indexed
+}
+
+func indexedActivityMatchesRow(entry *indexedActivity, workloadID string, idNeedles [2]string, nameNeedles [4]string) bool {
+	if workloadID != "" && entry.activity.WorkloadID == workloadID {
+		return true
+	}
+	for _, needle := range idNeedles {
+		if needle != "" && strings.Contains(entry.objectIDLower, needle) {
+			return true
+		}
+	}
+	for _, needle := range nameNeedles {
+		if needle != "" && strings.Contains(entry.objectNameLower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func applyBestActivityToSnapshot(row *SnapshotRow, indexed []indexedActivity) {
+	if row.Date.IsZero() || len(indexed) == 0 {
+		return
+	}
+	windowStart := row.Date.Add(-activityMatchWindow)
+	windowEnd := row.Date.Add(activityMatchWindow)
+	startIdx, _ := slices.BinarySearchFunc(indexed, windowStart, func(entry indexedActivity, target time.Time) int {
+		return entry.activity.StartTime.Compare(target)
+	})
+	idNeedles := [2]string{strings.ToLower(row.WorkloadID), strings.ToLower(row.ID)}
+	nameNeedles := [4]string{strings.ToLower(row.Volume), strings.ToLower(row.Path), strings.ToLower(row.Instance), strings.ToLower(row.Template)}
+
+	var bestAct *ActivitySeriesGQLNode
+	var bestDiff time.Duration = math.MaxInt64
+	for j := startIdx; j < len(indexed); j++ {
+		entry := &indexed[j]
+		if entry.activity.StartTime.After(windowEnd) {
+			break
+		}
+		if !indexedActivityMatchesRow(entry, row.WorkloadID, idNeedles, nameNeedles) {
+			continue
+		}
+		diff := entry.activity.StartTime.Sub(row.Date)
 		if diff < 0 {
 			diff = -diff
 		}
 		if diff < bestDiff {
 			bestDiff = diff
-			bestAct = act
+			bestAct = &entry.activity
 		}
 	}
 	if bestAct == nil {
@@ -562,8 +634,9 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 
 	logEvent(ctx, slog.LevelDebug, "rsc snapshot collected backup activity series", slog.Int("count", len(allActivities)))
 
+	indexed := indexBackupActivities(allActivities)
 	for i := range rows {
-		applyBestActivityToSnapshot(&rows[i], allActivities)
+		applyBestActivityToSnapshot(&rows[i], indexed)
 	}
 
 	return rows, nil
@@ -587,60 +660,16 @@ func UniqueSnapshotWorkloadIDs(rows []SnapshotRow) []string {
 }
 
 func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client, endpoint string, workloadIDs []string, maxResults, concurrency int) ([]ActivitySeriesGQLNode, error) {
-	workers := clampConcurrency(concurrency, 1)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan string)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var activities []ActivitySeriesGQLNode
-	var firstErr error
-
-	runWorker := func() {
-		for workloadID := range jobs {
-			workloadActivities, err := FetchBackupActivitySeries(ctx, client, endpoint, "", workloadID, maxResults)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("query backup activities for workload %q: %w", workloadID, err)
-					cancel()
-				}
-				mu.Unlock()
-				continue
-			}
-			for i := range workloadActivities {
-				workloadActivities[i].WorkloadID = workloadID
-			}
-			mu.Lock()
-			activities = append(activities, workloadActivities...)
-			mu.Unlock()
+	return runBoundedWorkers(ctx, workloadIDs, clampConcurrency(concurrency, 1), func(ctx context.Context, workloadID string) ([]ActivitySeriesGQLNode, error) {
+		workloadActivities, err := FetchBackupActivitySeries(ctx, client, endpoint, "", workloadID, maxResults)
+		if err != nil {
+			return nil, fmt.Errorf("query backup activities for workload %q: %w", workloadID, err)
 		}
-	}
-	for range workers {
-		wg.Go(runWorker)
-	}
-
-	dispatchWorkloadIDs(ctx, jobs, workloadIDs)
-	close(jobs)
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return activities, nil
-}
-
-func dispatchWorkloadIDs(ctx context.Context, jobs chan<- string, workloadIDs []string) {
-	for _, workloadID := range workloadIDs {
-		select {
-		case jobs <- workloadID:
-		case <-ctx.Done():
-			return
+		for i := range workloadActivities {
+			workloadActivities[i].WorkloadID = workloadID
 		}
-	}
+		return workloadActivities, nil
+	})
 }
 
 func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoint, searchTerm, workloadID string, maxResults int) ([]ActivitySeriesGQLNode, error) {

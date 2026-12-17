@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -36,6 +38,7 @@ const (
 	maxReadDuration      = time.Minute
 	slaRetryAttempts     = 3
 	retryBaseDelay       = 100 * time.Millisecond
+	retryMaxDelay        = 5 * time.Second
 )
 
 // Credentials is an in-memory service account. It is never persisted by rsc-go.
@@ -346,6 +349,20 @@ func requestAttempt(ctx context.Context, httpClient *http.Client, endpoint, quer
 	return nil, observed.header, retryable, lastErr
 }
 
+func retryDelay(attempt int, header http.Header) time.Duration {
+	if header != nil {
+		if raw := strings.TrimSpace(header.Get("Retry-After")); raw != "" {
+			if seconds, err := strconv.Atoi(raw); err == nil && seconds > 0 {
+				return min(time.Duration(seconds)*time.Second, retryMaxDelay)
+			}
+		}
+	}
+	base := min(retryBaseDelay*time.Duration(attempt), retryMaxDelay)
+	//nolint:gosec // G404: retry backoff jitter is non-cryptographic
+	jitter := time.Duration(rand.Int64N(int64(base/2) + 1))
+	return min(base+jitter, retryMaxDelay)
+}
+
 func request(ctx context.Context, httpClient *http.Client, endpoint, query string, variables, result any, attempts int) ([]byte, http.Header, error) {
 	if ctx == nil || httpClient == nil {
 		return nil, nil, errors.New("RSC request requires context and HTTP client")
@@ -369,7 +386,7 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 		lastErr = err
 		if attempt < attempts {
 			logEvent(ctx, slog.LevelWarn, "rsc transient request failure", slog.Int("attempt", attempt), slog.Int("attempts", attempts), slog.Any("error", lastErr))
-			timer := time.NewTimer(retryBaseDelay * time.Duration(attempt))
+			timer := time.NewTimer(retryDelay(attempt, header))
 			select {
 			case <-timer.C:
 			case <-ctx.Done():

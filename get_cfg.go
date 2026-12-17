@@ -13,7 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// rscSLAConfig represents the serialized declarative SLA policy configuration.
+// SLAConfig represents the serialized declarative SLA policy configuration.
 type SLAConfig struct {
 	ID                string                  `yaml:"id"`
 	Name              string                  `yaml:"name"`
@@ -30,7 +30,7 @@ type SLAConfig struct {
 	Assignments       []SLAAssignmentConfig   `yaml:"assignments,omitempty"`
 }
 
-// rscSLAScheduleConfig represents scheduled frequencies and retentions.
+// SLAScheduleConfig represents scheduled frequencies and retentions.
 type SLAScheduleConfig struct {
 	Minute    string `yaml:"minute,omitempty"`
 	Hourly    string `yaml:"hourly,omitempty"`
@@ -41,7 +41,7 @@ type SLAScheduleConfig struct {
 	Yearly    string `yaml:"yearly,omitempty"`
 }
 
-// rscSLAArchivalSpecConfig represents an archival policy target and tiering spec.
+// SLAArchivalSpecConfig represents an archival policy target and tiering spec.
 type SLAArchivalSpecConfig struct {
 	LocationName     string   `yaml:"location_name,omitempty"`
 	Threshold        int      `yaml:"threshold,omitempty"`
@@ -53,7 +53,7 @@ type SLAArchivalSpecConfig struct {
 	InstantTiering   bool     `yaml:"instant_tiering,omitempty"`
 }
 
-// rscSLAReplicationConfig represents replication targets and duration.
+// SLAReplicationConfig represents replication targets and duration.
 type SLAReplicationConfig struct {
 	ClusterName   string `yaml:"cluster_name,omitempty"`
 	Retention     string `yaml:"retention,omitempty"`
@@ -63,7 +63,7 @@ type SLAReplicationConfig struct {
 	AzureRegion   string `yaml:"azure_region,omitempty"`
 }
 
-// rscSLAAssignmentConfig represents a protected object or fileset assignment.
+// SLAAssignmentConfig represents a protected object or fileset assignment.
 type SLAAssignmentConfig struct {
 	Kind              string `yaml:"kind"`
 	Template          string `yaml:"template,omitempty"`
@@ -80,7 +80,7 @@ type SLAAssignmentConfig struct {
 	Volume            string `yaml:"volume,omitempty"`
 }
 
-// rscFilesetTemplateConfig represents a fileset template and its protected instances.
+// FilesetTemplateConfig represents a fileset template and its protected instances.
 type FilesetTemplateConfig struct {
 	Name          string                  `yaml:"name"`
 	ShareType     string                  `yaml:"share_type,omitempty"`
@@ -92,7 +92,7 @@ type FilesetTemplateConfig struct {
 	Instances     []FilesetInstanceConfig `yaml:"instances,omitempty"`
 }
 
-// rscFilesetInstanceConfig represents a specific host / share fileset instance.
+// FilesetInstanceConfig represents a specific host / share fileset instance.
 type FilesetInstanceConfig struct {
 	Name          string   `yaml:"name"`
 	Cluster       string   `yaml:"cluster,omitempty"`
@@ -101,7 +101,7 @@ type FilesetInstanceConfig struct {
 	EffectiveSLA  string   `yaml:"effective_sla,omitempty"`
 }
 
-// rscNASShareConfig represents an export/share registered in RSC.
+// NASShareConfig represents an export/share registered in RSC.
 type NASShareConfig struct {
 	Name           string `yaml:"name"`
 	ID             string `yaml:"id,omitempty"`
@@ -115,7 +115,7 @@ type NASShareConfig struct {
 	EffectiveSLA   string `yaml:"effective_sla,omitempty"`
 }
 
-// rscNASSystemConfig represents a storage system array or namespace registered in RSC.
+// NASSystemConfig represents a storage system array or namespace registered in RSC.
 type NASSystemConfig struct {
 	Name           string `yaml:"name"`
 	ID             string `yaml:"id,omitempty"`
@@ -126,7 +126,7 @@ type NASSystemConfig struct {
 	EffectiveSLA   string `yaml:"effective_sla,omitempty"`
 }
 
-// rscNASNamespaceConfig represents a NAS namespace.
+// NASNamespaceConfig represents a NAS namespace.
 type NASNamespaceConfig struct {
 	Name         string `yaml:"name"`
 	ID           string `yaml:"id,omitempty"`
@@ -135,7 +135,7 @@ type NASNamespaceConfig struct {
 	EffectiveSLA string `yaml:"effective_sla,omitempty"`
 }
 
-// rscClusterNodeConfig represents an individual cluster node.
+// ClusterNodeConfig represents an individual cluster node.
 type ClusterNodeConfig struct {
 	ID             string `yaml:"id,omitempty"`
 	Hostname       string `yaml:"hostname,omitempty"`
@@ -147,7 +147,7 @@ type ClusterNodeConfig struct {
 	HardwareHealth string `yaml:"hardware_health,omitempty"`
 }
 
-// rscClusterDiskConfig represents an individual disk.
+// ClusterDiskConfig represents an individual disk.
 type ClusterDiskConfig struct {
 	ID         string `yaml:"id,omitempty"`
 	NodeID     string `yaml:"node_id,omitempty"`
@@ -159,7 +159,7 @@ type ClusterDiskConfig struct {
 	DiskType   string `yaml:"disk_type,omitempty"`
 }
 
-// rscClusterMetricConfig represents storage capacity and data reduction metrics.
+// ClusterMetricConfig represents storage capacity and data reduction metrics.
 type ClusterMetricConfig struct {
 	TotalCapacity           int64  `yaml:"total_capacity,omitempty"`
 	UsedCapacity            int64  `yaml:"used_capacity,omitempty"`
@@ -178,7 +178,7 @@ type ClusterMetricConfig struct {
 	LastUpdateTime          string `yaml:"last_update_time,omitempty"`
 }
 
-// rscClusterConfig represents a connected Rubrik cluster.
+// ClusterConfig represents a connected Rubrik cluster.
 type ClusterConfig struct {
 	ID           string               `yaml:"id"`
 	Name         string               `yaml:"name"`
@@ -192,7 +192,7 @@ type ClusterConfig struct {
 	Disks        []ClusterDiskConfig  `yaml:"disks,omitempty"`
 }
 
-// rscTargetMappingConfig represents an archival/replication storage target configuration.
+// TargetMappingConfig represents an archival/replication storage target configuration.
 type TargetMappingConfig struct {
 	ID            string   `yaml:"id,omitempty"`
 	Name          string   `yaml:"name"`
@@ -201,7 +201,7 @@ type TargetMappingConfig struct {
 	ConsumedBytes int64    `yaml:"consumed_bytes,omitempty"`
 }
 
-// rscConfigDump is the root serialized YAML document containing full Rubrik configuration.
+// ConfigDump is the root serialized YAML document containing full Rubrik configuration.
 type ConfigDump struct {
 	SchemaVersion  string                  `yaml:"schema_version"`
 	GeneratedAt    string                  `yaml:"generated_at,omitempty"`
@@ -509,10 +509,16 @@ type detailedFilesetTemplateGQL struct {
 			EffectiveSLA  struct{ Name string } `json:"effectiveSlaDomain"`
 			Cluster       struct{ Name string } `json:"cluster"`
 		} `json:"nodes"`
+		PageInfo struct {
+			HasNextPage bool `json:"hasNextPage"`
+		} `json:"pageInfo"`
 	} `json:"descendantConnection"`
 }
 
-func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) FilesetTemplateConfig {
+func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) (FilesetTemplateConfig, error) {
+	if node.Descendants.PageInfo.HasNextPage {
+		return FilesetTemplateConfig{}, fmt.Errorf("RSC fileset template %q descendant inventory is truncated", node.Name)
+	}
 	includes := append([]string{}, node.Includes...)
 	sort.Strings(includes)
 	t := FilesetTemplateConfig{
@@ -544,7 +550,18 @@ func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) FilesetTemp
 	slices.SortFunc(t.Instances, func(a, b FilesetInstanceConfig) int {
 		return compareFold(a.Name, b.Name)
 	})
-	return t
+	return t, nil
+}
+
+func appendDetailedFilesetTemplates(dst []FilesetTemplateConfig, nodes []detailedFilesetTemplateGQL) ([]FilesetTemplateConfig, error) {
+	for _, node := range nodes {
+		template, err := convertDetailedFilesetTemplate(node)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, template)
+	}
+	return dst, nil
 }
 
 func fetchFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]FilesetTemplateConfig, error) {
@@ -574,8 +591,10 @@ func fetchFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endp
 			}
 			return nil, err
 		}
-		for _, node := range response.Data.Filesets.Nodes {
-			templates = append(templates, convertDetailedFilesetTemplate(node))
+		var err error
+		templates, err = appendDetailedFilesetTemplates(templates, response.Data.Filesets.Nodes)
+		if err != nil {
+			return nil, err
 		}
 		pageInfo := response.Data.Filesets.PageInfo
 		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset template")
@@ -681,41 +700,114 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 	return shares, nil
 }
 
-func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint string) ([]NASSystemConfig, []NASNamespaceConfig, error) {
-	const query = `query OpsctlNASObjectsDetailed { nasSystems(first: 100) { nodes { name id vendorType shareCount namespaceCount cluster { name } effectiveSlaDomain { name } } } nasNamespaces(first: 100) { nodes { name id vendorType cluster { name } effectiveSlaDomain { name } } } }`
-	var response struct {
-		Data struct {
-			NASSystems struct {
-				Nodes []struct {
-					Name           string                `json:"name"`
-					ID             string                `json:"id"`
-					VendorType     string                `json:"vendorType"`
-					ShareCount     int                   `json:"shareCount"`
-					NamespaceCount int                   `json:"namespaceCount"`
-					Cluster        struct{ Name string } `json:"cluster"`
-					EffectiveSLA   struct{ Name string } `json:"effectiveSlaDomain"`
-				} `json:"nodes"`
-			} `json:"nasSystems"`
-			NASNamespaces struct {
-				Nodes []struct {
-					Name         string                `json:"name"`
-					ID           string                `json:"id"`
-					VendorType   string                `json:"vendorType"`
-					Cluster      struct{ Name string } `json:"cluster"`
-					EffectiveSLA struct{ Name string } `json:"effectiveSlaDomain"`
-				} `json:"nodes"`
-			} `json:"nasNamespaces"`
-		} `json:"data"`
-	}
-	if err := executeSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
-		if IsNotFoundError(err) {
-			return nil, nil, nil
+type nasSystemGQLNode struct {
+	Name           string                `json:"name"`
+	ID             string                `json:"id"`
+	VendorType     string                `json:"vendorType"`
+	ShareCount     int                   `json:"shareCount"`
+	NamespaceCount int                   `json:"namespaceCount"`
+	Cluster        struct{ Name string } `json:"cluster"`
+	EffectiveSLA   FilesetSLA            `json:"effectiveSlaDomain"`
+}
+
+type nasNamespaceGQLNode struct {
+	Name         string                `json:"name"`
+	ID           string                `json:"id"`
+	VendorType   string                `json:"vendorType"`
+	Cluster      struct{ Name string } `json:"cluster"`
+	EffectiveSLA FilesetSLA            `json:"effectiveSlaDomain"`
+}
+
+func fetchAllNASSystems(ctx context.Context, client *http.Client, endpoint string) ([]nasSystemGQLNode, error) {
+	const query = `query OpsctlNASSystems($after: String) { nasSystems(first: 100, after: $after) { nodes { name id vendorType shareCount namespaceCount cluster { name } effectiveSlaDomain { id name } } pageInfo { endCursor hasNextPage } } }`
+	var systems []nasSystemGQLNode
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS system pagination exceeded page limit")
 		}
+		var response struct {
+			Data struct {
+				NASSystems struct {
+					Nodes    []nasSystemGQLNode `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"nasSystems"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			if IsNotFoundError(err) {
+				return systems, nil
+			}
+			return nil, err
+		}
+		systems = append(systems, response.Data.NASSystems.Nodes...)
+		pageInfo := response.Data.NASSystems.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "NAS system")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return systems, nil
+		}
+		after = next
+	}
+}
+
+func fetchAllNASNamespaces(ctx context.Context, client *http.Client, endpoint string) ([]nasNamespaceGQLNode, error) {
+	const query = `query OpsctlNASNamespaces($after: String) { nasNamespaces(first: 100, after: $after) { nodes { name id vendorType cluster { name } effectiveSlaDomain { id name } } pageInfo { endCursor hasNextPage } } }`
+	var namespaces []nasNamespaceGQLNode
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC NAS namespace pagination exceeded page limit")
+		}
+		var response struct {
+			Data struct {
+				NASNamespaces struct {
+					Nodes    []nasNamespaceGQLNode `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"nasNamespaces"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			if IsNotFoundError(err) {
+				return namespaces, nil
+			}
+			return nil, err
+		}
+		namespaces = append(namespaces, response.Data.NASNamespaces.Nodes...)
+		pageInfo := response.Data.NASNamespaces.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "NAS namespace")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return namespaces, nil
+		}
+		after = next
+	}
+}
+
+func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint string) ([]NASSystemConfig, []NASNamespaceConfig, error) {
+	rawSystems, err := fetchAllNASSystems(ctx, client, endpoint)
+	if err != nil {
+		return nil, nil, err
+	}
+	rawNamespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
+	if err != nil {
 		return nil, nil, err
 	}
 
-	systems := make([]NASSystemConfig, 0, len(response.Data.NASSystems.Nodes))
-	for _, sys := range response.Data.NASSystems.Nodes {
+	systems := make([]NASSystemConfig, 0, len(rawSystems))
+	for _, sys := range rawSystems {
 		systems = append(systems, NASSystemConfig{
 			Name:           sys.Name,
 			ID:             sys.ID,
@@ -730,8 +822,8 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 		return compareFold(a.Name, b.Name)
 	})
 
-	namespaces := make([]NASNamespaceConfig, 0, len(response.Data.NASNamespaces.Nodes))
-	for _, ns := range response.Data.NASNamespaces.Nodes {
+	namespaces := make([]NASNamespaceConfig, 0, len(rawNamespaces))
+	for _, ns := range rawNamespaces {
 		namespaces = append(namespaces, NASNamespaceConfig{
 			Name:         ns.Name,
 			ID:           ns.ID,
@@ -747,7 +839,7 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 	return systems, namespaces, nil
 }
 
-// serializeRSCConfigYAML serializes RSCConfigDump into git-diff friendly YAML format.
+// SerializeConfigYAML serializes ConfigDump into git-diff friendly YAML format.
 func SerializeConfigYAML(dump ConfigDump) ([]byte, error) {
 	dump = StableConfig(dump)
 	var buf bytes.Buffer

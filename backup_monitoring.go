@@ -642,7 +642,7 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 		if failCode != "" {
 			return fail(failCode, reqErr)
 		}
-		connection, ok := decodeMonitoringConnectionPage[backupActivityObservationWire](body, "activitySeriesConnection", plan.limits.PageSize)
+		connection, ok := decodeMonitoringPage(body, plan.limits.PageSize, (*activitySeriesPageResponse).connection)
 		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
@@ -667,28 +667,45 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	return read, nil
 }
 
-func decodeMonitoringConnectionPage[T any](body []byte, field string, pageSize int) (*inventoryConnection[T], bool) {
+type activitySeriesPageResponse struct {
+	Data *struct {
+		Connection *inventoryConnection[backupActivityObservationWire] `json:"activitySeriesConnection"`
+	} `json:"data"`
+}
+
+func (r *activitySeriesPageResponse) connection() *inventoryConnection[backupActivityObservationWire] {
+	if r.Data == nil {
+		return nil
+	}
+	return r.Data.Connection
+}
+
+type taskDetailPageResponse struct {
+	Data *struct {
+		Connection *inventoryConnection[backupTaskReportWire] `json:"taskDetailConnection"`
+	} `json:"data"`
+}
+
+func (r *taskDetailPageResponse) connection() *inventoryConnection[backupTaskReportWire] {
+	if r.Data == nil {
+		return nil
+	}
+	return r.Data.Connection
+}
+
+func decodeMonitoringPage[Resp, Node any](body []byte, pageSize int, extract func(*Resp) *inventoryConnection[Node]) (*inventoryConnection[Node], bool) {
 	if !utf8.Valid(body) {
 		return nil, false
 	}
-	var response struct {
-		Data map[string]json.RawMessage `json:"data"`
-	}
+	var response Resp
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, false
 	}
-	raw, ok := response.Data[field]
-	if !ok || len(raw) == 0 {
+	connection := extract(&response)
+	if !inventoryComplete(connection, pageSize) {
 		return nil, false
 	}
-	var connection inventoryConnection[T]
-	if err := json.Unmarshal(raw, &connection); err != nil {
-		return nil, false
-	}
-	if !inventoryComplete(&connection, pageSize) {
-		return nil, false
-	}
-	return &connection, true
+	return connection, true
 }
 
 type backupTaskchainObservationWire struct {
@@ -1180,7 +1197,7 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 		if failCode != "" {
 			return fail(failCode, reqErr)
 		}
-		connection, ok := decodeMonitoringConnectionPage[backupTaskReportWire](body, "taskDetailConnection", plan.limits.PageSize)
+		connection, ok := decodeMonitoringPage(body, plan.limits.PageSize, (*taskDetailPageResponse).connection)
 		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
