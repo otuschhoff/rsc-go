@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.5 - 2026-12-17
+
+- Bound `FetchClusterVisibility` to a single `clusterConnection(first: 100)` page and fail closed with `ErrIncompleteCluster` when `hasNextPage` is true, `len(nodes)` is outside `1..maxClusters`, or any returned cluster ID is invalid.
+- Enforce `descendantConnection(first: 100) { ... pageInfo { hasNextPage } }` fail-closed truncation checks in `appendFilesetSnapshotTargets` and `appendSLAFilesetTemplatePage`.
+- Upgrade `runBoundedWorkers` to index-slotted, lock-free deterministic result collection (`flattenWorkerResults`) and parallelize independent multi-root/NAS inventory scans in `FetchFilesetTemplatesDetailed` and `fetchSLAAssignmentInventory`.
+- Enforce `maxCursorBytes` (4096) and `len(nodes) <= first` bounds in `FetchBackupJobs`, clear popped BFS directory strings in `FetchSnapshotFileManifest`, reuse `advanceCursor` in `FetchSnapshotsForWorkload`, and remove unused `executeSLAGraphQL` and `SnapshotGQLDescendant.SnapshotConnection`.
+
 ## v0.6.4 - 2026-12-17
 
 - Clone `http.DefaultTransport` in `NewServiceAccount` and size `MaxIdleConns`, `MaxIdleConnsPerHost`, and `MaxConnsPerHost` to `maxWorkerConcurrency` (64) for concurrent connection pooling without mutating the process-global transport.

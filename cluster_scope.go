@@ -157,14 +157,24 @@ func FetchClusterVisibility(ctx context.Context, client *http.Client, endpoint s
 	if _, exists := ctx.Deadline(); !exists {
 		return 0, ErrIncompleteCluster
 	}
-	rows, err := FetchClusterInfosForCluster(ctx, client, endpoint, "")
-	if err != nil {
+	const query = `query OpsctlRSCInfo { clusterConnection(first: 100) { nodes { id } pageInfo { hasNextPage } } }`
+	var gqlResp GraphQLResponse
+	if _, _, err := request(ctx, client, endpoint, query, nil, &gqlResp, 1); err != nil {
 		return 0, err
 	}
-	if len(rows) > maxClusters {
+	if len(gqlResp.Errors) > 0 {
+		return 0, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
+	}
+	nodes := gqlResp.Data.ClusterConnection.Nodes
+	if len(nodes) == 0 || len(nodes) > maxClusters || gqlResp.Data.ClusterConnection.PageInfo.HasNextPage {
 		return 0, ErrIncompleteCluster
 	}
-	return len(rows), nil
+	for _, node := range nodes {
+		if !ValidObjectID(strings.TrimSpace(node.ID)) {
+			return 0, ErrIncompleteCluster
+		}
+	}
+	return len(nodes), nil
 }
 
 // ClusterIdentity verifies a single cluster by exact name and optional ID

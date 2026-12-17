@@ -173,21 +173,12 @@ func FetchSLADetail(ctx context.Context, client *http.Client, endpoint, id strin
 	return *response.Data.SLADomain, nil
 }
 
-func executeSLAGraphQL(ctx context.Context, client *http.Client, endpoint, query string, result any) error {
-	_, _, err := request(ctx, client, endpoint, query, nil, result, slaRetryAttempts)
-	return err
-}
-
 func isRetryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
 func FetchSLAAssignments(ctx context.Context, client *http.Client, endpoint, slaID, slaName string) ([]SLAAssignment, error) {
-	sources, err := FetchNASFilesetSources(ctx, client, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	return FetchSLAAssignmentsWithNAS(ctx, client, endpoint, slaID, slaName, sources)
+	return FetchSLAAssignmentsWithNAS(ctx, client, endpoint, slaID, slaName, nil)
 }
 
 type slaFilesetTemplateSet struct {
@@ -203,35 +194,43 @@ type slaAssignmentInventory struct {
 }
 
 func fetchSLAAssignmentInventory(ctx context.Context, client *http.Client, endpoint string, sources []NASFilesetSource) (slaAssignmentInventory, error) {
-	if sources == nil {
-		var err error
-		sources, err = FetchNASFilesetSources(ctx, client, endpoint)
-		if err != nil {
-			return slaAssignmentInventory{}, err
-		}
-	}
-	filesetSets := make([]slaFilesetTemplateSet, 0, 2)
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux} {
-		templates, err := fetchSLAFilesetTemplatesForRoot(ctx, client, endpoint, root)
-		if err != nil {
-			return slaAssignmentInventory{}, err
-		}
-		filesetSets = append(filesetSets, slaFilesetTemplateSet{root: root, templates: templates})
-	}
-	systems, err := fetchAllNASSystems(ctx, client, endpoint)
-	if err != nil {
-		return slaAssignmentInventory{}, err
-	}
-	namespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
-	if err != nil {
-		return slaAssignmentInventory{}, err
-	}
-	return slaAssignmentInventory{
-		filesetSets: filesetSets,
+	inv := slaAssignmentInventory{
+		filesetSets: []slaFilesetTemplateSet{{root: FilesetHostRootWindows}, {root: FilesetHostRootLinux}},
 		nasSources:  sources,
-		nasSystems:  systems,
-		nasNS:       namespaces,
-	}, nil
+	}
+	tasks := []func(context.Context) error{
+		func(ctx context.Context) error {
+			var err error
+			inv.filesetSets[0].templates, err = fetchSLAFilesetTemplatesForRoot(ctx, client, endpoint, FilesetHostRootWindows)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			inv.filesetSets[1].templates, err = fetchSLAFilesetTemplatesForRoot(ctx, client, endpoint, FilesetHostRootLinux)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			inv.nasSystems, err = fetchAllNASSystems(ctx, client, endpoint)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			inv.nasNS, err = fetchAllNASNamespaces(ctx, client, endpoint)
+			return err
+		},
+	}
+	if sources == nil {
+		tasks = append(tasks, func(ctx context.Context) error {
+			var err error
+			inv.nasSources, err = FetchNASFilesetSources(ctx, client, endpoint)
+			return err
+		})
+	}
+	_, err := runBoundedWorkers(ctx, tasks, len(tasks), func(ctx context.Context, task func(context.Context) error) ([]struct{}, error) {
+		return nil, task(ctx)
+	})
+	return inv, err
 }
 
 // FetchSLAAssignmentsWithNAS uses primary-fileset configured/effective matches
@@ -300,6 +299,9 @@ type slaFilesetDescendants struct {
 		ConfiguredSLA FilesetSLA     `json:"configuredSlaDomain"`
 		Cluster       FilesetCluster `json:"cluster"`
 	} `json:"nodes"`
+	PageInfo struct {
+		HasNextPage bool `json:"hasNextPage"`
+	} `json:"pageInfo"`
 }
 
 func resolveFilesetInstanceSLA(instanceEffective, instanceConfigured, templateEffective, templateConfigured FilesetSLA, slaID string) (FilesetSLA, bool) {
@@ -351,8 +353,18 @@ func appendSLAFilesetTemplateMatches(dst []SLAAssignment, root, slaID string, te
 	return dst
 }
 
+func appendSLAFilesetTemplatePage(dst []slaFilesetTemplateGQL, nodes []slaFilesetTemplateGQL) ([]slaFilesetTemplateGQL, error) {
+	for _, template := range nodes {
+		if template.DescendantConnection.PageInfo.HasNextPage {
+			return nil, fmt.Errorf("RSC SLA fileset template %q has more than 100 descendants; pagination is required", template.Name)
+		}
+		dst = append(dst, template)
+	}
+	return dst, nil
+}
+
 func fetchSLAFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]slaFilesetTemplateGQL, error) {
-	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
+	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	query := fmt.Sprintf(queryTemplate, root)
 	var templates []slaFilesetTemplateGQL
 	var after *string
@@ -379,7 +391,11 @@ func fetchSLAFilesetTemplatesForRoot(ctx context.Context, client *http.Client, e
 			}
 			return nil, err
 		}
-		templates = append(templates, response.Data.FilesetTemplates.Nodes...)
+		var err error
+		templates, err = appendSLAFilesetTemplatePage(templates, response.Data.FilesetTemplates.Nodes)
+		if err != nil {
+			return nil, err
+		}
 		pageInfo := response.Data.FilesetTemplates.PageInfo
 		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA fileset assignment")
 		if err != nil {

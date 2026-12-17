@@ -253,3 +253,20 @@ func TestIntrospectTypesMissingAliasFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchClusterVisibilitySinglePageFailClosed(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"clusterConnection":{"nodes":[{"id":"cluster-1"}],"pageInfo":{"hasNextPage":true,"endCursor":"c2"}}}}`)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	count, err := FetchClusterVisibility(ctx, server.Client(), server.URL, 100)
+	if !errors.Is(err, ErrIncompleteCluster) || count != 0 || calls.Load() != 1 {
+		t.Fatalf("FetchClusterVisibility(hasNextPage=true) = %d, %v, calls=%d; want 0, ErrIncompleteCluster, 1", count, err, calls.Load())
+	}
+}

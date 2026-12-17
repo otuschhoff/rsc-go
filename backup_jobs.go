@@ -53,8 +53,8 @@ func buildBackupJobsFilters(options BackupJobsOptions) (int, map[string]any, err
 	if first < 1 || first > maxPageSize {
 		return 0, nil, errors.New("RSC backup jobs page size must be between 1 and 100")
 	}
-	if options.After != nil && strings.TrimSpace(*options.After) == "" {
-		return 0, nil, errors.New("RSC backup jobs cursor must not be empty")
+	if options.After != nil && (strings.TrimSpace(*options.After) == "" || len(*options.After) > maxCursorBytes) {
+		return 0, nil, errors.New("RSC backup jobs cursor must be nonempty and at most 4096 bytes")
 	}
 	filters := map[string]any{"lastActivityType": []string{"BACKUP"}}
 	if options.WorkloadID != "" {
@@ -70,6 +70,24 @@ func buildBackupJobsFilters(options BackupJobsOptions) (int, map[string]any, err
 		filters["lastActivityStatus"] = options.Statuses
 	}
 	return first, filters, nil
+}
+
+func validateBackupJobsPage(nodes []BackupJob, first int, after, endCursor *string, hasNext bool) error {
+	if len(nodes) > first {
+		return errors.New("RSC backup jobs response exceeded the requested page size")
+	}
+	if endCursor != nil && len(*endCursor) > maxCursorBytes {
+		return errors.New("RSC backup jobs cursor exceeded 4096 bytes")
+	}
+	if hasNext && (endCursor == nil || strings.TrimSpace(*endCursor) == "" || (after != nil && *endCursor == *after)) {
+		return errors.New("RSC backup jobs pagination did not advance")
+	}
+	for _, job := range nodes {
+		if strings.TrimSpace(job.ActivitySeriesID) == "" || strings.TrimSpace(job.ClusterID) == "" || strings.TrimSpace(job.WorkloadID) == "" {
+			return errors.New("RSC backup job response is missing activity, cluster, or workload identity")
+		}
+	}
+	return nil
 }
 
 func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, options BackupJobsOptions) (BackupJobPage, error) {
@@ -105,13 +123,8 @@ func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, 
 		return BackupJobPage{}, errors.New("RSC backup jobs response is incomplete")
 	}
 	page := connection.PageInfo
-	if *page.HasNextPage && (page.EndCursor == nil || *page.EndCursor == "" || (options.After != nil && *page.EndCursor == *options.After)) {
-		return BackupJobPage{}, errors.New("RSC backup jobs pagination did not advance")
-	}
-	for _, job := range connection.Nodes {
-		if strings.TrimSpace(job.ActivitySeriesID) == "" || strings.TrimSpace(job.ClusterID) == "" || strings.TrimSpace(job.WorkloadID) == "" {
-			return BackupJobPage{}, errors.New("RSC backup job response is missing activity, cluster, or workload identity")
-		}
+	if err := validateBackupJobsPage(connection.Nodes, first, options.After, page.EndCursor, *page.HasNextPage); err != nil {
+		return BackupJobPage{}, err
 	}
 	return BackupJobPage{Jobs: connection.Nodes, EndCursor: page.EndCursor, HasNextPage: *page.HasNextPage}, nil
 }

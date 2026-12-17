@@ -127,13 +127,6 @@ type SnapshotGQLDescendant struct {
 	ConfiguredSLADomain FilesetSLA     `json:"configuredSlaDomain"`
 	EffectiveSLADomain  FilesetSLA     `json:"effectiveSlaDomain"`
 	Cluster             FilesetCluster `json:"cluster"`
-	SnapshotConnection  struct {
-		Nodes    []SnapshotGQLNode `json:"nodes"`
-		PageInfo struct {
-			EndCursor   *string `json:"endCursor"`
-			HasNextPage bool    `json:"hasNextPage"`
-		} `json:"pageInfo"`
-	} `json:"snapshotConnection"`
 }
 
 type SnapshotGQLTemplate struct {
@@ -168,7 +161,10 @@ type WorkloadSnapshotTarget struct {
 	IsNASShare   bool
 }
 
-func appendFilesetSnapshotTargets(dst []WorkloadSnapshotTarget, template SnapshotGQLTemplate) []WorkloadSnapshotTarget {
+func appendFilesetSnapshotTargets(dst []WorkloadSnapshotTarget, template SnapshotGQLTemplate) ([]WorkloadSnapshotTarget, error) {
+	if template.Descendants.PageInfo.HasNextPage {
+		return nil, fmt.Errorf("RSC fileset template %q has more than 100 descendants; pagination is required", template.Name)
+	}
 	shareType := template.ShareType
 	if shareType == "" {
 		shareType = template.OSType
@@ -200,7 +196,18 @@ func appendFilesetSnapshotTargets(dst []WorkloadSnapshotTarget, template Snapsho
 			ShareType:    shareType,
 		})
 	}
-	return dst
+	return dst, nil
+}
+
+func appendFilesetSnapshotTargetPage(dst []WorkloadSnapshotTarget, templates []SnapshotGQLTemplate) ([]WorkloadSnapshotTarget, error) {
+	for _, template := range templates {
+		var err error
+		dst, err = appendFilesetSnapshotTargets(dst, template)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return dst, nil
 }
 
 func fetchFilesetSnapshotTargetsForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]WorkloadSnapshotTarget, error) {
@@ -231,8 +238,10 @@ func fetchFilesetSnapshotTargetsForRoot(ctx context.Context, client *http.Client
 			}
 			return nil, err
 		}
-		for _, template := range response.Data.Filesets.Nodes {
-			targets = appendFilesetSnapshotTargets(targets, template)
+		var err error
+		targets, err = appendFilesetSnapshotTargetPage(targets, response.Data.Filesets.Nodes)
+		if err != nil {
+			return nil, err
 		}
 		pageInfo := response.Data.Filesets.PageInfo
 		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset snapshot")
@@ -413,6 +422,21 @@ func clampConcurrency(value, fallback int) int {
 	return value
 }
 
+func flattenWorkerResults[Out any](perItem [][]Out) []Out {
+	total := 0
+	for _, chunk := range perItem {
+		total += len(chunk)
+	}
+	if total == 0 {
+		return nil
+	}
+	results := make([]Out, 0, total)
+	for _, chunk := range perItem {
+		results = append(results, chunk...)
+	}
+	return results
+}
+
 func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int, fn func(context.Context, In) ([]Out, error)) ([]Out, error) {
 	if ctx == nil {
 		return nil, errors.New("RSC worker pool requires context")
@@ -424,16 +448,15 @@ func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	jobs := make(chan In)
+	jobs := make(chan int)
+	perItem := make([][]Out, len(items))
 	var wg sync.WaitGroup
-	var mu sync.Mutex
 	var errOnce sync.Once
-	var results []Out
 	var firstErr error
 
 	worker := func() {
-		for item := range jobs {
-			out, err := fn(ctx, item)
+		for idx := range jobs {
+			out, err := fn(ctx, items[idx])
 			if err != nil {
 				errOnce.Do(func() {
 					firstErr = err
@@ -441,9 +464,7 @@ func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int
 				})
 				continue
 			}
-			mu.Lock()
-			results = append(results, out...)
-			mu.Unlock()
+			perItem[idx] = out
 		}
 	}
 	for range workers {
@@ -451,9 +472,9 @@ func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int
 	}
 
 dispatch:
-	for _, item := range items {
+	for idx := range items {
 		select {
-		case jobs <- item:
+		case jobs <- idx:
 		case <-ctx.Done():
 			break dispatch
 		}
@@ -466,7 +487,7 @@ dispatch:
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return results, nil
+	return flattenWorkerResults(perItem), nil
 }
 
 type workloadTargetGroup struct {
@@ -828,15 +849,15 @@ func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoin
 		for _, node := range response.Data.Snapshots.Nodes {
 			snapshots = append(snapshots, normalizeWorkloadSnapshotNode(node))
 		}
-		if !*response.Data.Snapshots.PageInfo.HasNextPage {
+		pageInfo := response.Data.Snapshots.PageInfo
+		next, more, err := advanceCursor(seen, *pageInfo.HasNextPage, pageInfo.EndCursor, "workload snapshot")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
 			break
 		}
-		cursor := response.Data.Snapshots.PageInfo.EndCursor
-		if cursor == nil || *cursor == "" || len(*cursor) > maxCursorBytes || seen[*cursor] {
-			return nil, errors.New("RSC workload snapshot pagination did not advance")
-		}
-		seen[*cursor] = true
-		after = cursor
+		after = next
 	}
 	return snapshots, nil
 }

@@ -609,13 +609,12 @@ func fetchFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endp
 }
 
 func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]FilesetTemplateConfig, error) {
-	var templates []FilesetTemplateConfig
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		rows, err := fetchFilesetTemplatesForRoot(ctx, client, endpoint, root)
-		if err != nil {
-			return nil, err
-		}
-		templates = append(templates, rows...)
+	roots := []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS}
+	templates, err := runBoundedWorkers(ctx, roots, len(roots), func(ctx context.Context, root string) ([]FilesetTemplateConfig, error) {
+		return fetchFilesetTemplatesForRoot(ctx, client, endpoint, root)
+	})
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(templates, func(a, b FilesetTemplateConfig) int {
 		return compareFold(a.Name, b.Name)

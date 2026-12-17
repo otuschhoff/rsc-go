@@ -232,6 +232,7 @@ func FetchSnapshotFileManifest(ctx context.Context, client *http.Client, endpoin
 	}
 	for len(builder.queue) > 0 {
 		directory := builder.queue[0]
+		builder.queue[0] = ""
 		builder.queue = builder.queue[1:]
 		if err := builder.browseDirectory(ctx, client, endpoint, snapshotID, directory); err != nil {
 			return SnapshotManifest{}, err

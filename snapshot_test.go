@@ -1052,6 +1052,34 @@ func TestFetchRSCSnapshotsGraphQL(t *testing.T) {
 	}
 }
 
+func TestTruncatedFilesetDescendantsAndBackupJobsBounds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var payload struct{ Query string }
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if strings.Contains(payload.Query, "activitySeriesConnection") {
+			_, _ = w.Write([]byte(`{"data":{"activitySeriesConnection":{"nodes":[{"activitySeriesId":"s1","clusterUuid":"c1","fid":"w1"},{"activitySeriesId":"s2","clusterUuid":"c1","fid":"w2"}],"pageInfo":{"hasNextPage":false}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"filesetTemplates":{"nodes":[{"name":"tmpl-big","descendantConnection":{"nodes":[],"pageInfo":{"hasNextPage":true}}}],"pageInfo":{"hasNextPage":false}}}}`))
+	}))
+	defer server.Close()
+
+	if _, err := FetchSnapshots(t.Context(), server.Client(), server.URL, 2); err == nil || !strings.Contains(err.Error(), "more than 100 descendants") {
+		t.Fatalf("FetchSnapshots truncated descendants error = %v", err)
+	}
+	if _, err := FetchSLAAssignmentsWithNAS(t.Context(), server.Client(), server.URL, "sla-1", "Gold", []NASFilesetSource{}); err == nil || !strings.Contains(err.Error(), "more than 100 descendants") {
+		t.Fatalf("FetchSLAAssignmentsWithNAS truncated descendants error = %v", err)
+	}
+	if _, err := FetchBackupJobs(t.Context(), server.Client(), server.URL, BackupJobsOptions{First: 1}); err == nil || !strings.Contains(err.Error(), "exceeded the requested page size") {
+		t.Fatalf("FetchBackupJobs over-page error = %v", err)
+	}
+	oversizeCursor := strings.Repeat("c", maxCursorBytes+1)
+	if _, err := FetchBackupJobs(t.Context(), server.Client(), server.URL, BackupJobsOptions{After: &oversizeCursor}); err == nil || !strings.Contains(err.Error(), "4096 bytes") {
+		t.Fatalf("FetchBackupJobs oversize cursor error = %v", err)
+	}
+}
+
 func TestFilterBrokenRSCSnapshots(t *testing.T) {
 	rows := []SnapshotRow{
 		{ID: "healthy", TargetHost: "ncl1-1-vs-21.example.com", Volume: "data"},

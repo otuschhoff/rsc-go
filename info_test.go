@@ -265,8 +265,8 @@ func TestExecuteRSCSLAGraphQLRetriesTransientStatus(t *testing.T) {
 			OK bool `json:"ok"`
 		} `json:"data"`
 	}
-	if err := executeSLAGraphQL(context.Background(), server.Client(), server.URL, "query { ok }", &response); err != nil {
-		t.Fatalf("executeRSCSLAGraphQL: %v", err)
+	if _, _, err := request(context.Background(), server.Client(), server.URL, "query { ok }", nil, &response, slaRetryAttempts); err != nil {
+		t.Fatalf("request with SLA retry: %v", err)
 	}
 	if attempts != 3 || !response.Data.OK {
 		t.Fatalf("attempts/result = %d/%#v, want 3/success", attempts, response)
