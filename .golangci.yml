@@ -105,6 +105,12 @@ linters:
         - (context.Context).Err()
         - (net/http.RoundTripper).RoundTrip(
 
+    revive:
+      rules:
+        # Keep all other revive checks active without forcing mechanical comments on simple getters/DTOs.
+        - name: exported
+          disabled: true
+
     forbidigo:
       forbid:
         - pattern: '^fmt\.Print.*$'

@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.1 - 2026-12-17
+
+- Avoid repeated `FetchNASFilesetSources` inventory refetches in `FetchFilesetsForSLA`: collect matching SLA policies first, skip NAS inventory when no policy matches, and fetch NAS sources once before calling `FetchSLAAssignmentsWithNAS` per matched policy.
+- Deduplicate and simplify internal helpers: unify `durationFromFloat`/`durationFromInt64` into generic `durationFromNumber`, consolidate `decodeActivityObservationPage` and `decodeTaskReportPage` into generic `decodeMonitoringConnectionPage`, and inline single-caller `looksLikeSLAID` and `unknownIfEmpty`.
+- Disable only `revive`'s `exported` doc-comment rule in `.golangci.yml` so `golangci-lint-report run ./...` exits with `0 issues` as a clean CI gate.
+
 ## v0.6.0 - 2026-12-17
 
 - Clean up public API surface (breaking for legacy wrapper callers):

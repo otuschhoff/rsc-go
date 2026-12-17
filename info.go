@@ -262,21 +262,25 @@ func decodeSLAPolicyNode(node slaDomainGQLNode) SLAPolicy {
 		Retention:     SummarizeRetention(node.SnapshotSchedule),
 		RetentionDays: RetentionDays(node.SnapshotSchedule),
 	}
-	if strings.TrimSpace(node.CDMID) != "" {
-		policy.Kind = "cluster"
-		if policy.ID == "" {
-			policy.ID = strings.TrimSpace(node.CDMID)
-		}
-		policy.Cluster = strings.TrimSpace(node.Cluster.Name)
-		if spec := node.ArchivalSpec; spec.ArchivalLocationName != "" || spec.Threshold != 0 {
-			policy.Archive = fmt.Sprintf("after %d %s: %s", spec.Threshold, strings.TrimSpace(spec.ThresholdUnit), unknownIfEmpty(spec.ArchivalLocationName))
-		}
+	if strings.TrimSpace(node.CDMID) == "" {
+		policy.Kind = "global"
+		policy.ObjectTypes = node.ObjectTypes
+		policy.Archive = SummarizeArchival(node.ArchivalSpecs)
+		policy.Default = node.IsDefault
 		return policy
 	}
-	policy.Kind = "global"
-	policy.ObjectTypes = node.ObjectTypes
-	policy.Archive = SummarizeArchival(node.ArchivalSpecs)
-	policy.Default = node.IsDefault
+	policy.Kind = "cluster"
+	if policy.ID == "" {
+		policy.ID = strings.TrimSpace(node.CDMID)
+	}
+	policy.Cluster = strings.TrimSpace(node.Cluster.Name)
+	if spec := node.ArchivalSpec; spec.ArchivalLocationName != "" || spec.Threshold != 0 {
+		location := strings.TrimSpace(spec.ArchivalLocationName)
+		if location == "" {
+			location = "unknown"
+		}
+		policy.Archive = fmt.Sprintf("after %d %s: %s", spec.Threshold, strings.TrimSpace(spec.ThresholdUnit), location)
+	}
 	return policy
 }
 
@@ -721,12 +725,4 @@ func NormalizeDiskMedia(diskType string, diskMode string) string {
 		}
 		return "UNKNOWN"
 	}
-}
-
-func unknownIfEmpty(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "unknown"
-	}
-	return value
 }

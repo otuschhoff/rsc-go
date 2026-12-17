@@ -886,24 +886,14 @@ func parseSnapshotDateString(v string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unrecognized date format: %q", v)
 }
 
-func durationFromFloat(v float64) time.Duration {
+func durationFromNumber[T ~int64 | ~float64](v T) time.Duration {
 	if v > unixMillisThreshold {
 		return time.Duration(v)
 	}
 	if v > durationMillisThreshold {
-		return time.Duration(v * float64(time.Millisecond))
+		return time.Duration(v * T(time.Millisecond))
 	}
-	return time.Duration(v * float64(time.Second))
-}
-
-func durationFromInt64(v int64) time.Duration {
-	if v > unixMillisThreshold {
-		return time.Duration(v)
-	}
-	if v > durationMillisThreshold {
-		return time.Duration(v) * time.Millisecond
-	}
-	return time.Duration(v) * time.Second
+	return time.Duration(v * T(time.Second))
 }
 
 func ParseDuration(val any) time.Duration {
@@ -911,11 +901,11 @@ func ParseDuration(val any) time.Duration {
 	case time.Duration:
 		return v
 	case float64:
-		return durationFromFloat(v)
+		return durationFromNumber(v)
 	case int64:
-		return durationFromInt64(v)
+		return durationFromNumber(v)
 	case int:
-		return durationFromInt64(int64(v))
+		return durationFromNumber(int64(v))
 	case string:
 		v = strings.TrimSpace(v)
 		if v == "" || v == "-" {
@@ -925,7 +915,7 @@ func ParseDuration(val any) time.Duration {
 			return d
 		}
 		if sec, err := strconv.ParseFloat(v, 64); err == nil {
-			return durationFromFloat(sec)
+			return durationFromNumber(sec)
 		}
 	}
 	return 0

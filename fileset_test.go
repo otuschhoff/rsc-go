@@ -1,6 +1,12 @@
 package rsc
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -69,12 +75,67 @@ func TestSortRSCFilesetsByTarget(t *testing.T) {
 	}
 }
 
-func TestLooksLikeRSCSLAID(t *testing.T) {
-	if !looksLikeSLAID("D50661A3-B4AC-46C2-AA1A-2E102E9417F7", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
-		t.Fatal("expected matching SLA ID to be recognized")
+func TestNormalizePolicyAssignments(t *testing.T) {
+	policy := SLAPolicy{ID: "d50661a3-b4ac-46c2-aa1a-2e102e9417f7", Name: "NFS_DIRECT_ARCHIVE_4d_1y"}
+	rows := []SLAAssignment{
+		{EffectiveSLAName: "D50661A3-B4AC-46C2-AA1A-2E102E9417F7"},
+		{EffectiveSLAName: "Custom_Effective_SLA", ConfiguredSLAName: "Custom_Configured"},
+		{Kind: "NAS_FILESET", EffectiveSLAName: "D50661A3-B4AC-46C2-AA1A-2E102E9417F7"},
 	}
-	if looksLikeSLAID("NFS_DIRECT_ARCHIVE_4d_1y", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
-		t.Fatal("SLA name must not be recognized as an ID")
+	normalizePolicyAssignments(rows, policy)
+	if rows[0].EffectiveSLAName != policy.Name || rows[0].ConfiguredSLAName != policy.Name || rows[0].SLAName != policy.Name {
+		t.Fatalf("row[0] not normalized: %+v", rows[0])
+	}
+	if rows[1].EffectiveSLAName != "Custom_Effective_SLA" || rows[1].ConfiguredSLAName != "Custom_Configured" || rows[1].SLAName != policy.Name {
+		t.Fatalf("row[1] unexpectedly altered: %+v", rows[1])
+	}
+	if rows[2].EffectiveSLAName != "D50661A3-B4AC-46C2-AA1A-2E102E9417F7" {
+		t.Fatalf("NAS_FILESET row should not be overwritten: %+v", rows[2])
+	}
+}
+
+func TestFetchFilesetsForSLAFetchesNASSourcesOnce(t *testing.T) {
+	var nasCalls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(payload.Query, "slaDomains"):
+			_, _ = w.Write([]byte(`{"data":{"slaDomains":{"nodes":[{"id":"sla-1","name":"Gold_1"},{"id":"sla-2","name":"Gold_2"}],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(payload.Query, "nasShares"):
+			nasCalls.Add(1)
+			_, _ = w.Write([]byte(`{"data":{"nasShares":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(payload.Query, "filesetTemplates"):
+			_, _ = w.Write([]byte(`{"data":{"filesetTemplates":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(payload.Query, "protectedObjectsConnection"):
+			_, _ = w.Write([]byte(`{"data":{"protectedObjectsConnection":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
+		case strings.Contains(payload.Query, "nasSystems"):
+			_, _ = w.Write([]byte(`{"data":{"nasSystems":{"nodes":[]},"nasNamespaces":{"nodes":[]}}}`))
+		default:
+			http.Error(w, "unexpected query: "+payload.Query, http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	if _, err := FetchFilesetsForSLA(context.Background(), server.Client(), server.URL, "Gold_*"); err != nil {
+		t.Fatalf("FetchFilesetsForSLA(Gold_*): %v", err)
+	}
+	if got := nasCalls.Load(); got != 1 {
+		t.Fatalf("nasShares calls for 2 matching policies = %d, want 1", got)
+	}
+
+	nasCalls.Store(0)
+	if _, err := FetchFilesetsForSLA(context.Background(), server.Client(), server.URL, "NoMatch_*"); err != nil {
+		t.Fatalf("FetchFilesetsForSLA(NoMatch_*): %v", err)
+	}
+	if got := nasCalls.Load(); got != 0 {
+		t.Fatalf("nasShares calls for 0 matching policies = %d, want 0", got)
 	}
 }
 

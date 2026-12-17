@@ -22,7 +22,7 @@ func normalizePolicyAssignments(rows []SLAAssignment, policy SLAPolicy) {
 		if strings.TrimSpace(rows[index].ConfiguredSLAName) == "" {
 			rows[index].ConfiguredSLAName = policy.Name
 		}
-		if strings.TrimSpace(rows[index].EffectiveSLAName) == "" || looksLikeSLAID(rows[index].EffectiveSLAName, policy.ID) {
+		if strings.TrimSpace(rows[index].EffectiveSLAName) == "" || strings.EqualFold(strings.TrimSpace(rows[index].EffectiveSLAName), strings.TrimSpace(policy.ID)) {
 			rows[index].EffectiveSLAName = policy.Name
 		}
 		rows[index].SLAName = policy.Name
@@ -34,12 +34,22 @@ func FetchFilesetsForSLA(ctx context.Context, client *http.Client, endpoint, fil
 	if err != nil {
 		return nil, err
 	}
-	var assignments []SLAAssignment
+	var matched []SLAPolicy
 	for _, policy := range policies {
-		if !globMatch(filter, policy.Name) && !globMatch(filter, policy.ID) {
-			continue
+		if globMatch(filter, policy.Name) || globMatch(filter, policy.ID) {
+			matched = append(matched, policy)
 		}
-		policyAssignments, err := FetchSLAAssignments(ctx, client, endpoint, policy.ID, policy.Name)
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+	sources, err := FetchNASFilesetSources(ctx, client, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	var assignments []SLAAssignment
+	for _, policy := range matched {
+		policyAssignments, err := FetchSLAAssignmentsWithNAS(ctx, client, endpoint, policy.ID, policy.Name, sources)
 		if err != nil {
 			return nil, err
 		}
@@ -47,10 +57,6 @@ func FetchFilesetsForSLA(ctx context.Context, client *http.Client, endpoint, fil
 		assignments = append(assignments, policyAssignments...)
 	}
 	return assignments, nil
-}
-
-func looksLikeSLAID(value, policyID string) bool {
-	return strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(policyID))
 }
 
 func SortFilesetsByTarget(rows []SLAAssignment) {

@@ -642,7 +642,7 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 		if failCode != "" {
 			return fail(failCode, reqErr)
 		}
-		connection, ok := decodeActivityObservationPage(body, plan.limits.PageSize)
+		connection, ok := decodeMonitoringConnectionPage[backupActivityObservationWire](body, "activitySeriesConnection", plan.limits.PageSize)
 		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
@@ -667,22 +667,28 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	return read, nil
 }
 
-func decodeActivityObservationPage(body []byte, pageSize int) (*inventoryConnection[backupActivityObservationWire], bool) {
+func decodeMonitoringConnectionPage[T any](body []byte, field string, pageSize int) (*inventoryConnection[T], bool) {
 	if !utf8.Valid(body) {
 		return nil, false
 	}
 	var response struct {
-		Data *struct {
-			Connection *inventoryConnection[backupActivityObservationWire] `json:"activitySeriesConnection"`
-		} `json:"data"`
+		Data map[string]json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
 		return nil, false
 	}
-	if response.Data == nil || !inventoryComplete(response.Data.Connection, pageSize) {
+	raw, ok := response.Data[field]
+	if !ok || len(raw) == 0 {
 		return nil, false
 	}
-	return response.Data.Connection, true
+	var connection inventoryConnection[T]
+	if err := json.Unmarshal(raw, &connection); err != nil {
+		return nil, false
+	}
+	if !inventoryComplete(&connection, pageSize) {
+		return nil, false
+	}
+	return &connection, true
 }
 
 type backupTaskchainObservationWire struct {
@@ -1092,24 +1098,6 @@ func prepareTaskReportReadPlan(ctx context.Context, client *http.Client, endpoin
 	return plan, nil
 }
 
-func decodeTaskReportPage(body []byte, pageSize int) (*inventoryConnection[backupTaskReportWire], bool) {
-	if !utf8.Valid(body) {
-		return nil, false
-	}
-	var response struct {
-		Data *struct {
-			Connection *inventoryConnection[backupTaskReportWire] `json:"taskDetailConnection"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, false
-	}
-	if response.Data == nil || !inventoryComplete(response.Data.Connection, pageSize) {
-		return nil, false
-	}
-	return response.Data.Connection, true
-}
-
 func (p *taskReportReadPlan) validateRow(source *backupTaskReportWire, seenRows map[string]bool) (BackupTaskReportObservation, bool) {
 	if source == nil {
 		return BackupTaskReportObservation{}, false
@@ -1192,7 +1180,7 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 		if failCode != "" {
 			return fail(failCode, reqErr)
 		}
-		connection, ok := decodeTaskReportPage(body, plan.limits.PageSize)
+		connection, ok := decodeMonitoringConnectionPage[backupTaskReportWire](body, "taskDetailConnection", plan.limits.PageSize)
 		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
