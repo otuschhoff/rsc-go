@@ -323,10 +323,37 @@ func TestGlobMatchEdgeCases(t *testing.T) {
 		{"foo[0-9]+.bar", "foo[0-9]+.bar", true},
 		{"foo[0-9]+.bar", "foo1.bar", false},
 		{"  *Prod*  ", "  lab-prod-01  ", true},
+		{"*ÄÖÜ*", "prefix-äöü-suffix", true},
+		{"*äöü*", "PREFIX-ÄÖÜ-SUFFIX", true},
 	} {
 		if got := globMatch(tc.pattern, tc.value); got != tc.want {
 			t.Errorf("globMatch(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
 		}
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !globMatch("*Prod*01", "lab-PROD-server-01") {
+			t.Fatal("expected match")
+		}
+	}); allocs != 0 {
+		t.Errorf("globMatch allocated %v times, want 0", allocs)
+	}
+}
+
+func TestRequestRetryRespectsContextCancelDuringBackoff(t *testing.T) {
+	attempts := 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"message":"transient"}`)
+		cancel()
+	}))
+	defer server.Close()
+	err := ExecuteSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil)
+	if !errors.Is(err, context.Canceled) || attempts != 1 {
+		t.Fatalf("canceled retry backoff: attempts=%d err=%v, want 1/context.Canceled", attempts, err)
 	}
 }
 

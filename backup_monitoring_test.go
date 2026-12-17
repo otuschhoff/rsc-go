@@ -153,16 +153,18 @@ func TestActiveBackupActivityReadFailuresAndBounds(t *testing.T) {
 					rows = append(rows, other)
 				}
 				response := monitoringFixtureConnection(rows, more, cursor)
-				connection := response["data"].(map[string]any)["activitySeriesConnection"].(map[string]any)
+				data, _ := response["data"].(map[string]any)
+				connection, _ := data["activitySeriesConnection"].(map[string]any)
 				switch scenario {
 				case "missing connection":
-					delete(response["data"].(map[string]any), "activitySeriesConnection")
+					delete(data, "activitySeriesConnection")
 				case "missing nodes":
 					delete(connection, "nodes")
 				case "missing page info":
 					delete(connection, "pageInfo")
 				case "missing page status":
-					delete(connection["pageInfo"].(map[string]any), "hasNextPage")
+					pageInfo, _ := connection["pageInfo"].(map[string]any)
+					delete(pageInfo, "hasNextPage")
 				}
 				body, _ := json.Marshal(response)
 				status := 200
@@ -354,15 +356,18 @@ func TestActiveBackupActivityRevisionsAndChildLifecycle(t *testing.T) {
 func TestActiveBackupActivityObservationsWithoutTimeWindow(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		var payload struct {
-			Variables map[string]any `json:"variables"`
+			Variables struct {
+				Filters map[string][]string `json:"filters"`
+			} `json:"variables"`
 		}
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			t.Error(err)
 			return
 		}
-		filters := payload.Variables["filters"].(map[string]any)
-		if len(filters) != 4 || filters["objectFid"].([]any)[0] != monitoringFixtureWorkload ||
-			filters["clusterId"].([]any)[0] != monitoringFixtureCluster || filters["lastActivityType"].([]any)[0] != "BACKUP" {
+		filters := payload.Variables.Filters
+		if len(filters) != 4 || len(filters["objectFid"]) != 1 || filters["objectFid"][0] != monitoringFixtureWorkload ||
+			len(filters["clusterId"]) != 1 || filters["clusterId"][0] != monitoringFixtureCluster ||
+			len(filters["lastActivityType"]) != 1 || filters["lastActivityType"][0] != "BACKUP" {
 			t.Error("scope broadened or unsupported/time filters added")
 		}
 		rows := []any{}
@@ -538,8 +543,8 @@ func TestProtectionTaskReportsFailures(t *testing.T) {
 					}
 				}
 				response := monitoringTaskReportFixtureConnection(rows, more, cursor)
-				data := response["data"].(map[string]any)
-				connection := data["taskDetailConnection"].(map[string]any)
+				data, _ := response["data"].(map[string]any)
+				connection, _ := data["taskDetailConnection"].(map[string]any)
 				switch scenario {
 				case "missing connection":
 					delete(data, "taskDetailConnection")
@@ -548,7 +553,8 @@ func TestProtectionTaskReportsFailures(t *testing.T) {
 				case "missing page info":
 					delete(connection, "pageInfo")
 				case "missing page status":
-					delete(connection["pageInfo"].(map[string]any), "hasNextPage")
+					pageInfo, _ := connection["pageInfo"].(map[string]any)
+					delete(pageInfo, "hasNextPage")
 				}
 				body, _ := json.Marshal(response)
 				status := 200
@@ -762,15 +768,24 @@ func TestProtectionTaskReportsScopedEvidence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		requests++
 		var payload struct {
-			Variables map[string]any `json:"variables"`
+			Variables struct {
+				Filter struct {
+					TimeGt       string   `json:"time_gt"`
+					TimeLt       string   `json:"time_lt"`
+					ClusterUUID  []string `json:"clusterUuid"`
+					TaskCategory []string `json:"taskCategory"`
+					SearchTerm   any      `json:"searchTerm"`
+				} `json:"filter"`
+			} `json:"variables"`
 		}
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			t.Error(err)
 			return
 		}
-		filter := payload.Variables["filter"].(map[string]any)
-		if filter["time_gt"] != "2026-11-03T10:00:00Z" || filter["time_lt"] != "2026-11-03T11:00:00Z" ||
-			filter["clusterUuid"].([]any)[0] != monitoringFixtureCluster || filter["taskCategory"].([]any)[0] != "Protection" || filter["searchTerm"] != nil {
+		filter := payload.Variables.Filter
+		if filter.TimeGt != "2026-11-03T10:00:00Z" || filter.TimeLt != "2026-11-03T11:00:00Z" ||
+			len(filter.ClusterUUID) != 1 || filter.ClusterUUID[0] != monitoringFixtureCluster ||
+			len(filter.TaskCategory) != 1 || filter.TaskCategory[0] != "Protection" || filter.SearchTerm != nil {
 			t.Error("incorrect source scope/window or fuzzy identity selection")
 		}
 		workload, rowID := monitoringFixtureWorkload, 1
@@ -864,13 +879,15 @@ func TestBackupMonitoringSourceStatesAndWindows(t *testing.T) {
 				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 					writer.Header().Set("Content-Type", "application/json")
 					var payload struct {
-						Variables map[string]any `json:"variables"`
+						Variables struct {
+							Filters map[string]any `json:"filters"`
+						} `json:"variables"`
 					}
 					if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 						t.Error(err)
 						return
 					}
-					filters := payload.Variables["filters"].(map[string]any)
+					filters := payload.Variables.Filters
 					prefix := "lastUpdatedTime"
 					if field == BackupActivityStartTime {
 						prefix = "startTime"
@@ -925,7 +942,7 @@ func TestBackupMonitoringIncompleteReads(t *testing.T) {
 			if scenario == "page limit" {
 				options.Limits.MaxPages = 1
 			}
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				requests++
 				writer.Header().Set("Content-Type", "application/json")
 				row := monitoringFixtureRow()
@@ -987,8 +1004,8 @@ func TestBackupMonitoringIncompleteReads(t *testing.T) {
 					return
 				}
 				response := monitoringFixtureConnection(rows, more, cursor)
-				data := response["data"].(map[string]any)
-				connection := data["activitySeriesConnection"].(map[string]any)
+				data, _ := response["data"].(map[string]any)
+				connection, _ := data["activitySeriesConnection"].(map[string]any)
 				switch scenario {
 				case "missing connection":
 					delete(data, "activitySeriesConnection")
@@ -997,7 +1014,8 @@ func TestBackupMonitoringIncompleteReads(t *testing.T) {
 				case "missing page info":
 					delete(connection, "pageInfo")
 				case "missing page status":
-					delete(connection["pageInfo"].(map[string]any), "hasNextPage")
+					pageInfo, _ := connection["pageInfo"].(map[string]any)
+					delete(pageInfo, "hasNextPage")
 				}
 				_ = json.NewEncoder(writer).Encode(response)
 				if scenario == "oversize" {
@@ -1151,7 +1169,7 @@ func TestBackupMonitoringPrivacyAndIsolation(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "monitor-fixture/1", Logf: func(_ int, format string, args ...any) {
+			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "monitor-fixture/1", Logf: func(_ int, _ string, _ ...any) {
 				t.Error("one-attempt monitoring unexpectedly logged a source failure")
 			}})
 			read, err := ReadBackupActivityObservations(ctx, client, "https://fixture.invalid/api/graphql", monitoringFixtureOptions())
@@ -1204,7 +1222,7 @@ func TestBackupMonitoringCancellationAndDeadline(t *testing.T) {
 
 func TestKnownBackupTaskchainReplayAndBoundaries(t *testing.T) {
 	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		requests++
 		writer.Header().Set("Content-Type", "application/json")
 		attempts := 1
@@ -1261,14 +1279,20 @@ func TestBackupMonitoringExactScopeAndNullableValues(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 			writer.Header().Set("Content-Type", "application/json")
 			var payload struct {
-				Variables map[string]any `json:"variables"`
+				Variables struct {
+					Filters struct {
+						LastActivityStatus []string `json:"lastActivityStatus"`
+						LastActivityType   []string `json:"lastActivityType"`
+					} `json:"filters"`
+				} `json:"variables"`
 			}
 			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 				t.Error(err)
 				return
 			}
-			filters := payload.Variables["filters"].(map[string]any)
-			if filters["lastActivityStatus"].([]any)[0] != "QUEUED" || filters["lastActivityType"].([]any)[0] != "BACKUP" {
+			filters := payload.Variables.Filters
+			if len(filters.LastActivityStatus) != 1 || filters.LastActivityStatus[0] != "QUEUED" ||
+				len(filters.LastActivityType) != 1 || filters.LastActivityType[0] != "BACKUP" {
 				t.Error("source status/type scope not explicit")
 			}
 			row := monitoringFixtureRow()

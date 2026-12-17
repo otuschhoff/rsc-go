@@ -373,7 +373,10 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 
 			rows := make([]SnapshotRow, 0, len(snapshotNodes))
 			for _, snapNode := range snapshotNodes {
-				snapDate, _ := ParseSnapshotDate(snapNode.Date)
+				snapDate, dateErr := ParseSnapshotDate(snapNode.Date)
+				if dateErr != nil {
+					logf(ctx, "rsc snapshot: ignoring malformed date on snapshot %q: %v", snapNode.ID, dateErr)
+				}
 				snapSize := GetSnapshotSize(snapNode)
 				snapDuration := ParseDuration(snapNode.BackupDuration)
 				if snapDuration == 0 {
@@ -947,7 +950,7 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 			case "d", "day", "days":
 				return now.AddDate(0, 0, -n), nil
 			case "w", "week", "weeks":
-				return now.AddDate(0, 0, -n*7), nil
+				return now.AddDate(0, 0, -n*daysPerWeek), nil
 			case "mo", "month", "months":
 				return now.AddDate(0, -n, 0), nil
 			case "y", "yr", "year", "years":

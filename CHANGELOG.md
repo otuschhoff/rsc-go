@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.5.5 - 2026-12-17
+
+- Make `globMatch` zero-allocation by folding ASCII and UTF-8 runes inline via
+  `nextLowerRune` (shared with `compareFold`), verified with a zero-allocation
+  test.
+- Add context-aware linear backoff (`100ms * attempt`) between transient
+  `429`/`5xx` retries in `request()` while preserving transient retry logging
+  and immediate cancellation on `ctx.Done()`.
+- Log malformed snapshot dates in `QueryWorkloadSnapshotsParallel` instead of
+  silently discarding parse errors, reuse `daysPerWeek` in `ParseTimeframe`,
+  and eliminate all remaining `forcetypeassert` and unused-parameter lint
+  findings in tests.
+
 ## v0.5.4 - 2026-12-17
 
 - Raise the minimum Go version to `go 1.26.12` in `go.mod` and

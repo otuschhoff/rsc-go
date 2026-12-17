@@ -34,6 +34,7 @@ const (
 	maxWorkerConcurrency = 64
 	maxReadDuration      = time.Minute
 	slaRetryAttempts     = 3
+	retryBaseDelay       = 100 * time.Millisecond
 	defaultLogLevel      = 2
 
 	hostRootWindows = "WINDOWS_HOST_ROOT"
@@ -261,26 +262,8 @@ func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label str
 // compareFold compares a and b case-insensitively without heap allocations.
 func compareFold(a, b string) int {
 	for len(a) > 0 && len(b) > 0 {
-		var ra, rb rune
-		var sa, sb int
-		if a[0] < utf8.RuneSelf {
-			ra, sa = rune(a[0]), 1
-			if ra >= 'A' && ra <= 'Z' {
-				ra += 'a' - 'A'
-			}
-		} else {
-			ra, sa = utf8.DecodeRuneInString(a)
-			ra = unicode.ToLower(ra)
-		}
-		if b[0] < utf8.RuneSelf {
-			rb, sb = rune(b[0]), 1
-			if rb >= 'A' && rb <= 'Z' {
-				rb += 'a' - 'A'
-			}
-		} else {
-			rb, sb = utf8.DecodeRuneInString(b)
-			rb = unicode.ToLower(rb)
-		}
+		ra, sa := nextLowerRune(a)
+		rb, sb := nextLowerRune(b)
 		if ra != rb {
 			if ra < rb {
 				return -1
@@ -379,35 +362,62 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 		}
 		if attempt < attempts {
 			logf(ctx, "rsc: transient request failure (attempt %d/%d): %v", attempt, attempts, lastErr)
+			timer := time.NewTimer(retryBaseDelay * time.Duration(attempt))
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, observed.header, ctx.Err()
+			}
 		}
 	}
 	return nil, nil, lastErr
 }
 
+func nextLowerRune(s string) (rune, int) {
+	if s[0] < utf8.RuneSelf {
+		r := rune(s[0])
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r, 1
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	return unicode.ToLower(r), size
+}
+
 func globMatch(pattern, value string) bool {
-	pattern = strings.ToLower(strings.TrimSpace(pattern))
-	value = strings.ToLower(strings.TrimSpace(value))
+	pattern = strings.TrimSpace(pattern)
+	value = strings.TrimSpace(value)
 	if pattern == "" || pattern == "*" {
 		return true
 	}
 	pi, vi := 0, 0
 	starIdx, matchIdx := -1, 0
 	for vi < len(value) {
-		switch {
-		case pi < len(pattern) && pattern[pi] == '*':
+		if pi < len(pattern) && pattern[pi] == '*' {
 			starIdx = pi
 			matchIdx = vi
 			pi++
-		case pi < len(pattern) && pattern[pi] == value[vi]:
-			pi++
-			vi++
-		case starIdx != -1:
-			pi = starIdx + 1
-			matchIdx++
-			vi = matchIdx
-		default:
-			return false
+			continue
 		}
+		if pi < len(pattern) {
+			pr, ps := nextLowerRune(pattern[pi:])
+			vr, vs := nextLowerRune(value[vi:])
+			if pr == vr {
+				pi += ps
+				vi += vs
+				continue
+			}
+		}
+		if starIdx != -1 {
+			_, ms := nextLowerRune(value[matchIdx:])
+			matchIdx += ms
+			vi = matchIdx
+			pi = starIdx + 1
+			continue
+		}
+		return false
 	}
 	for pi < len(pattern) && pattern[pi] == '*' {
 		pi++

@@ -15,7 +15,7 @@ func TestKnownBackupTaskchainObservations(t *testing.T) {
 	const id = "00000000-0000-4000-8000-000000000010"
 	for _, state := range []string{"READY", "RUNNING", "SUCCEEDED", "FAILED", "CANCELED", "CANCELING", "UNDOING", "UNKNOWN", "FUTURE_STATE"} {
 		t.Run(state, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				writer.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(writer).Encode(map[string]any{"data": map[string]any{"taskchain": map[string]any{
 					"taskchainUuid": id, "state": state, "parentTaskchainId": "", "jobType": "source-job-type", "startTime": "2026-11-03T10:00:00Z", "endTime": "2026-11-03T10:05:00Z", "progressedAt": nil, "currentTaskExecutionAttempts": 2,
@@ -53,19 +53,27 @@ func TestBackupActivityMonitoringObservations(t *testing.T) {
 		requests++
 		writer.Header().Set("Content-Type", "application/json")
 		var payload struct {
-			Variables map[string]any `json:"variables"`
+			Variables struct {
+				After   *string `json:"after"`
+				Filters struct {
+					LastUpdatedTimeGt string   `json:"lastUpdatedTimeGt"`
+					LastUpdatedTimeLt string   `json:"lastUpdatedTimeLt"`
+					ObjectFID         []string `json:"objectFid"`
+					ClusterID         []string `json:"clusterId"`
+				} `json:"filters"`
+			} `json:"variables"`
 		}
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			t.Error(err)
 			return
 		}
-		filters := payload.Variables["filters"].(map[string]any)
-		if filters["lastUpdatedTimeGt"] != "2026-11-03T10:00:00Z" || filters["lastUpdatedTimeLt"] != "2026-11-03T11:00:00Z" ||
-			filters["objectFid"].([]any)[0] != workload || filters["clusterId"].([]any)[0] != cluster {
+		filters := payload.Variables.Filters
+		if filters.LastUpdatedTimeGt != "2026-11-03T10:00:00Z" || filters.LastUpdatedTimeLt != "2026-11-03T11:00:00Z" ||
+			len(filters.ObjectFID) != 1 || filters.ObjectFID[0] != workload || len(filters.ClusterID) != 1 || filters.ClusterID[0] != cluster {
 			t.Errorf("unexpected source filters")
 		}
 		status, series, transferred := "Running", "00000000-0000-4000-8000-000000000003", any(nil)
-		if payload.Variables["after"] != nil {
+		if payload.Variables.After != nil {
 			status, series, transferred = "Queued", "00000000-0000-4000-8000-000000000004", 0
 		}
 		row := map[string]any{
@@ -240,7 +248,7 @@ func TestSnapshotFilesFailures(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				requests++
 				writer.Header().Set("Content-Type", "application/json")
 				if test.status != 0 {
@@ -275,7 +283,7 @@ func TestSnapshotManifestLimits(t *testing.T) {
 		{name: "unknown mode", mode: "OTHER"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				writer.Header().Set("Content-Type", "application/json")
 				entryPath := "/entry"
 				if test.name == "directory cycle" {
@@ -503,7 +511,7 @@ func TestBackupJobResponses(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			requests := 0
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 				requests++
 				writer.Header().Set("Content-Type", "application/json")
 				_, _ = writer.Write([]byte(test.body))
@@ -556,7 +564,7 @@ func TestBackupJobRequestsNotReplayed(t *testing.T) {
 		for _, failure := range []string{"HTTP", "GraphQL", "canceled"} {
 			t.Run(operation+"/"+failure, func(t *testing.T) {
 				requests := 0
-				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+				server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 					requests++
 					writer.Header().Set("Content-Type", "application/json")
 					if failure == "HTTP" {
