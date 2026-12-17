@@ -40,7 +40,7 @@ type NodeStats struct {
 func (sample NodeStats) Timestamp() (time.Time, error) {
 	parsed, err := time.Parse(time.RFC3339Nano, sample.Time)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, fmt.Errorf("parse RSC node stats timestamp: %w", err)
 	}
 	return parsed.UTC(), nil
 }

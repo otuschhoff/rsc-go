@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.8 - 2026-12-17
+
+- Require every requested alias key to be present in `FetchTypeIntrospection`
+  responses so missing aliases fail closed with `ErrInvalidIntrospection`, while
+  preserving explicit `null` entries for unknown GraphQL types.
+- Constrain `fetchScopedCluster` to the concrete cluster result types
+  (`ClusterInfo | HealthInfo | DFInfo | ClusterNodeStatsInfo`), wrap
+  `time.Parse` errors in `NodeStats.Timestamp`, and use
+  `http.StatusInternalServerError` in `ClassifyError`.
+- Reuse the exported `BackupStatusFilter*`, `BackupRawStatus*`, and
+  `BackupActivityTypeBackup` constants internally in `backup_monitoring.go`,
+  fix test `err` shadowing and synchronize `lastQuery` in
+  `cluster_scope_test.go`, and add regression coverage for missing
+  introspection aliases.
+
 ## v0.5.7 - 2026-12-17
 
 - Add bounded, singleton-validated cluster-scoped APIs (`ClusterScope`,

@@ -90,7 +90,7 @@ func ClassifyError(err error) ErrorKind {
 		case requestErr.StatusCode == http.StatusUnauthorized || requestErr.StatusCode == http.StatusForbidden:
 			return ErrorKindDenied
 		case requestErr.StatusCode == http.StatusTooManyRequests ||
-			(requestErr.StatusCode >= 500 && requestErr.StatusCode < 600):
+			(requestErr.StatusCode >= http.StatusInternalServerError && requestErr.StatusCode < 600):
 			return ErrorKindTransient
 		case requestErr.StatusCode != 0:
 			return ErrorKindPermanent
@@ -106,7 +106,8 @@ func ClassifyError(err error) ErrorKind {
 	return ErrorKindPermanent
 }
 
-func fetchScopedCluster[T any](
+//nolint:ireturn // generic helper returns the caller-selected concrete cluster value type
+func fetchScopedCluster[T ClusterInfo | HealthInfo | DFInfo | ClusterNodeStatsInfo](
 	ctx context.Context,
 	client *http.Client,
 	scope ClusterScope,
@@ -292,7 +293,11 @@ func FetchTypeIntrospection(ctx context.Context, client *http.Client, endpoint s
 	}
 	result := make(map[string]any, len(typeNames))
 	for index, name := range typeNames {
-		result[name] = response.Data["t"+strconv.Itoa(index)]
+		value, ok := response.Data["t"+strconv.Itoa(index)]
+		if !ok {
+			return nil, ErrInvalidIntrospection
+		}
+		result[name] = value
 	}
 	return result, nil
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -105,14 +106,14 @@ func TestClassifyError(t *testing.T) {
 }
 
 func TestClusterScopeOperations(t *testing.T) {
-	var lastQuery string
+	var lastQuery atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var payload struct {
 			Query string `json:"query"`
 		}
 		_ = json.NewDecoder(req.Body).Decode(&payload)
-		lastQuery = payload.Query
+		lastQuery.Store(payload.Query)
 		switch {
 		case strings.Contains(payload.Query, "OpsctlRSCInfo"):
 			_, _ = io.WriteString(w, `{"data":{"clusterConnection":{"nodes":[{"id":"cluster-1","name":"lab","version":"9.0"}]}}}`)
@@ -138,24 +139,25 @@ func TestClusterScopeOperations(t *testing.T) {
 	defer cancel()
 
 	// Missing deadline must fail closed
-	if _, err := client.CheckClusterVisibility(t.Context(), 100); !errors.Is(err, ErrIncompleteCluster) {
-		t.Fatalf("missing deadline accepted: %v", err)
+	if _, checkErr := client.CheckClusterVisibility(t.Context(), 100); !errors.Is(checkErr, ErrIncompleteCluster) {
+		t.Fatalf("missing deadline accepted: %v", checkErr)
 	}
 	count, err := client.CheckClusterVisibility(ctx, 100)
 	if err != nil || count != 1 {
 		t.Fatalf("CheckClusterVisibility = %d, %v", count, err)
 	}
-	if _, err := client.CheckClusterVisibility(ctx, 0); !errors.Is(err, ErrIncompleteCluster) {
-		t.Fatalf("zero maxClusters accepted: %v", err)
+	if _, checkErr := client.CheckClusterVisibility(ctx, 0); !errors.Is(checkErr, ErrIncompleteCluster) {
+		t.Fatalf("zero maxClusters accepted: %v", checkErr)
 	}
 
 	scope := ClusterScope{ID: "cluster-1", Name: "lab"}
 	info, err := client.ClusterIdentity(ctx, scope)
-	if err != nil || info.ClusterID != "cluster-1" || strings.Contains(lastQuery, "clusterNodeConnection") {
+	queryText, _ := lastQuery.Load().(string)
+	if err != nil || info.ClusterID != "cluster-1" || strings.Contains(queryText, "clusterNodeConnection") {
 		t.Fatalf("ClusterIdentity = %+v, %v", info, err)
 	}
-	if _, err := client.ClusterIdentity(ctx, ClusterScope{ID: "other", Name: "lab"}); !errors.Is(err, ErrIncompleteCluster) {
-		t.Fatalf("wrong ID accepted: %v", err)
+	if _, idErr := client.ClusterIdentity(ctx, ClusterScope{ID: "other", Name: "lab"}); !errors.Is(idErr, ErrIncompleteCluster) {
+		t.Fatalf("wrong ID accepted: %v", idErr)
 	}
 
 	health, err := client.ClusterHealth(ctx, scope)
@@ -214,5 +216,40 @@ func TestEmptyClusterResultClassifiesAsIncomplete(t *testing.T) {
 		if !errors.Is(call, ErrIncompleteCluster) || ClassifyError(call) != ErrorKindInvalid {
 			t.Fatalf("empty cluster error = %v (kind=%q), want ErrIncompleteCluster/%q", call, ClassifyError(call), ErrorKindInvalid)
 		}
+	}
+}
+
+func TestIntrospectTypesMissingAliasFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError bool
+	}{
+		{name: "missing_alias", body: `{"data":{}}`, wantError: true},
+		{name: "explicit_null_unknown_type", body: `{"data":{"t0":null}}`, wantError: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			got, err := client.IntrospectTypes(ctx, []string{"MissingType"})
+			if tc.wantError {
+				if !errors.Is(err, ErrInvalidIntrospection) || got != nil {
+					t.Fatalf("IntrospectTypes = %#v, %v; want nil, ErrInvalidIntrospection", got, err)
+				}
+				return
+			}
+			if err != nil || len(got) != 1 || got["MissingType"] != nil {
+				t.Fatalf("IntrospectTypes = %#v, %v; want map with nil entry", got, err)
+			}
+		})
 	}
 }

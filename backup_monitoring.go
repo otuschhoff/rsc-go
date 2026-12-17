@@ -347,18 +347,18 @@ func monitoringScopeIDs(values []string) ([]string, map[string]bool, bool) {
 
 func monitoringEventStatus(raw string) string {
 	switch raw {
-	case "Running":
-		return "RUNNING"
-	case "Queued":
-		return "QUEUED"
+	case BackupRawStatusRunning:
+		return BackupStatusFilterRunning
+	case BackupRawStatusQueued:
+		return BackupStatusFilterQueued
 	case "Success":
 		return "SUCCESS"
 	case "Failure":
 		return "FAILURE"
 	case "Canceled":
 		return "CANCELED"
-	case "Canceling":
-		return "CANCELING"
+	case BackupRawStatusCanceling:
+		return BackupStatusFilterCanceling
 	case "Info":
 		return "INFO"
 	case "Warning":
@@ -468,11 +468,11 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	}
 	statuses := make(map[string]bool)
 	for _, status := range options.Statuses {
-		if active && status != "RUNNING" && status != "QUEUED" && status != "CANCELING" {
+		if active && status != BackupStatusFilterRunning && status != BackupStatusFilterQueued && status != BackupStatusFilterCanceling {
 			return fail(ErrBackupMonitoringOptions, errors.New("active read requires RUNNING, QUEUED, or CANCELING status"))
 		}
 		switch status {
-		case "RUNNING", "QUEUED", "SUCCESS", "FAILURE", "CANCELED", "CANCELING", "INFO", "WARNING", "TASK_SUCCESS", "TASK_FAILURE", "PARTIAL_SUCCESS", "UNKNOWN_EVENT_STATUS":
+		case BackupStatusFilterRunning, BackupStatusFilterQueued, "SUCCESS", "FAILURE", "CANCELED", BackupStatusFilterCanceling, "INFO", "WARNING", "TASK_SUCCESS", "TASK_FAILURE", "PARTIAL_SUCCESS", "UNKNOWN_EVENT_STATUS":
 		default:
 			return fail(ErrBackupMonitoringOptions, errors.New("unsupported event status filter"))
 		}
@@ -553,7 +553,7 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 			source.SeriesID, source.WorkloadID, source.ClusterID = strings.ToLower(source.SeriesID), strings.ToLower(source.WorkloadID), strings.ToLower(source.ClusterID)
 			if !monitoringUUID(source.SeriesID) || !monitoringUUID(source.WorkloadID) || !monitoringUUID(source.ClusterID) || seenSeries[source.SeriesID] ||
 				(len(workloadSet) > 0 && !workloadSet[source.WorkloadID]) || (len(clusterSet) > 0 && !clusterSet[source.ClusterID]) ||
-				source.LastActivityType != "Backup" || source.LastActivityStatus == "" ||
+				source.LastActivityType != BackupActivityTypeBackup || source.LastActivityStatus == "" ||
 				!source.StartTime.present || !source.LastUpdated.present || !source.LastEventAddedAt.present || !source.LastVerifiedAt.present ||
 				!source.DataTransferred.present || !source.LogicalSize.present || !source.AttemptNumber.present || !source.IsPolaris.present ||
 				(len(statuses) > 0 && !statuses[monitoringEventStatus(source.LastActivityStatus)]) {
