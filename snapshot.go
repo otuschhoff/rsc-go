@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"path"
@@ -192,7 +193,7 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 			}
 			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 				if IsNotFoundError(err) {
-					logf(ctx, "rsc snapshot: fileset source type %s not found: %v", root, err)
+					logEvent(ctx, slog.LevelDebug, "rsc snapshot fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
 					break
 				}
 				return nil, err
@@ -249,10 +250,10 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 	if nasErr == nil && len(nasTargets) > 0 {
 		targets = append(targets, nasTargets...)
 	} else if nasErr != nil {
-		logf(ctx, "rsc snapshot: NAS shares target fetch unavailable: %v", nasErr)
+		logEvent(ctx, slog.LevelDebug, "rsc snapshot NAS shares target fetch unavailable", slog.Any("error", nasErr))
 	}
 
-	logf(ctx, "rsc snapshot: querying snapshots for %d workloads (concurrency=%d)", len(targets), concurrency)
+	logEvent(ctx, slog.LevelDebug, "rsc snapshot querying workload snapshots", slog.Int("workloads", len(targets)), slog.Int("concurrency", concurrency))
 	return QueryWorkloadSnapshotsParallel(ctx, client, endpoint, targets, concurrency)
 }
 
@@ -375,7 +376,7 @@ func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, en
 			for _, snapNode := range snapshotNodes {
 				snapDate, dateErr := ParseSnapshotDate(snapNode.Date)
 				if dateErr != nil {
-					logf(ctx, "rsc snapshot: ignoring malformed date on snapshot %q: %v", snapNode.ID, dateErr)
+					logEvent(ctx, slog.LevelWarn, "rsc snapshot ignoring malformed date", slog.String("snapshot_id", snapNode.ID), slog.Any("error", dateErr))
 				}
 				snapSize := GetSnapshotSize(snapNode)
 				snapDuration := ParseDuration(snapNode.BackupDuration)
@@ -503,7 +504,7 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 		}
 	}
 
-	logf(ctx, "rsc snapshot: collected %d backup activity series for detailed enrichment", len(allActivities))
+	logEvent(ctx, slog.LevelDebug, "rsc snapshot collected backup activity series", slog.Int("count", len(allActivities)))
 
 	for i := range rows {
 		row := &rows[i]

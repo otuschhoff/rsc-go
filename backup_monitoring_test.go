@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,7 +100,7 @@ func TestActiveBackupActivityReadFailuresAndBounds(t *testing.T) {
 			if scenario == "deadline" {
 				options.Limits.MaxDuration = time.Millisecond
 			}
-			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "active-fixture/1", Logf: func(int, string, ...any) { t.Error("source error logged") }})
+			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "active-fixture/1", Logger: slog.New(failLogHandler{t: t, msg: "source error logged"})})
 			if scenario == "canceled" {
 				canceled, cancel := context.WithCancel(ctx)
 				cancel()
@@ -1169,9 +1170,7 @@ func TestBackupMonitoringPrivacyAndIsolation(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
-			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "monitor-fixture/1", Logf: func(_ int, _ string, _ ...any) {
-				t.Error("one-attempt monitoring unexpectedly logged a source failure")
-			}})
+			ctx := WithRequestOptions(t.Context(), RequestOptions{UserAgent: "monitor-fixture/1", Logger: slog.New(failLogHandler{t: t, msg: "one-attempt monitoring unexpectedly logged a source failure"})})
 			read, err := ReadBackupActivityObservations(ctx, client, "https://fixture.invalid/api/graphql", monitoringFixtureOptions())
 			if requests != 1 {
 				t.Fatal("monitoring retried or discovered credentials")

@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.5.6 - 2026-12-17
+
+- Migrate all library logging to standard-library `log/slog`: replace
+  `RequestOptions.Logf` with request-scoped `RequestOptions.Logger *slog.Logger`
+  (silent when nil, never using global logger state) and emit typed `slog.Attr`
+  events via `Logger.LogAttrs` across `client.go`, `sla.go`, and `snapshot.go`.
+- Enable `sloglint` and deny the legacy `log` package via `depguard` in
+  `.golangci.yml`.
+- Update monitoring tests to assert no logging via a `slog.Handler` test double
+  and add `TestRequestOptionsSlogLogger` verifying structured retry logging.
+
 ## v0.5.5 - 2026-12-17
 
 - Make `globMatch` zero-allocation by folding ASCII and UTF-8 runes inline via

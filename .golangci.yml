@@ -61,6 +61,7 @@ linters:
     - gomoddirectives
     - forbidigo
     - gosec
+    - sloglint
     - unused
     - ineffassign
     - unparam
@@ -107,7 +108,7 @@ linters:
     forbidigo:
       forbid:
         - pattern: '^fmt\.Print.*$'
-          msg: "Library code must not write to stdout; return values or use RequestOptions.Logf"
+          msg: "Library code must not write to stdout; return values or use RequestOptions.Logger (log/slog)"
         - pattern: '^http\.DefaultClient$'
           msg: "Use caller-supplied or explicitly configured *http.Client, never http.DefaultClient"
         - pattern: '^polaris\.(FindAccount|DefaultUserAccount|UserAccountFromEnv|UserAccountFromFile|DefaultServiceAccount|ServiceAccountFromEnv|ServiceAccountFromFile|SetLogLevelFromEnv|NewClient|NewClientWithLogger)$'
@@ -121,6 +122,8 @@ linters:
               desc: "Deprecated; use io and os packages"
             - pkg: "math/rand$"
               desc: "Use math/rand/v2 or crypto/rand"
+            - pkg: "log$"
+              desc: "Use log/slog via RequestOptions.Logger instead of the global log package"
         library_boundaries:
           files:
             - "$all"

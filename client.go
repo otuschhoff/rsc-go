@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -35,7 +36,6 @@ const (
 	maxReadDuration      = time.Minute
 	slaRetryAttempts     = 3
 	retryBaseDelay       = 100 * time.Millisecond
-	defaultLogLevel      = 2
 
 	hostRootWindows = "WINDOWS_HOST_ROOT"
 	hostRootLinux   = "LINUX_HOST_ROOT"
@@ -227,7 +227,7 @@ func (client *Client) EnrichSnapshotActivities(ctx context.Context, rows []Snaps
 // RequestOptions applies only to the request context, never global state.
 type RequestOptions struct {
 	UserAgent string
-	Logf      func(level int, format string, args ...any)
+	Logger    *slog.Logger
 }
 
 type requestOptionsKey struct{}
@@ -236,9 +236,9 @@ func WithRequestOptions(ctx context.Context, options RequestOptions) context.Con
 	return context.WithValue(ctx, requestOptionsKey{}, options)
 }
 
-func logf(ctx context.Context, format string, args ...any) {
-	if options, ok := ctx.Value(requestOptionsKey{}).(RequestOptions); ok && options.Logf != nil {
-		options.Logf(defaultLogLevel, format, args...)
+func logEvent(ctx context.Context, level slog.Level, msg string, attrs ...slog.Attr) {
+	if options, ok := ctx.Value(requestOptionsKey{}).(RequestOptions); ok && options.Logger != nil {
+		options.Logger.LogAttrs(ctx, level, msg, attrs...)
 	}
 }
 
@@ -361,7 +361,7 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 			return nil, observed.header, lastErr
 		}
 		if attempt < attempts {
-			logf(ctx, "rsc: transient request failure (attempt %d/%d): %v", attempt, attempts, lastErr)
+			logEvent(ctx, slog.LevelWarn, "rsc transient request failure", slog.Int("attempt", attempt), slog.Int("attempts", attempts), slog.Any("error", lastErr))
 			timer := time.NewTimer(retryBaseDelay * time.Duration(attempt))
 			select {
 			case <-timer.C:

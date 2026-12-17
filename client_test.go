@@ -1,12 +1,14 @@
 package rsc
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,19 @@ type fixtureTransport func(*http.Request) (*http.Response, error)
 func (transport fixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return transport(req)
 }
+
+type failLogHandler struct {
+	t   *testing.T
+	msg string
+}
+
+func (failLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h failLogHandler) Handle(context.Context, slog.Record) error {
+	h.t.Error(h.msg)
+	return nil
+}
+func (h failLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h failLogHandler) WithGroup(string) slog.Handler      { return h }
 
 func TestServiceAccountInMemoryConcurrentRequests(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -354,6 +369,32 @@ func TestRequestRetryRespectsContextCancelDuringBackoff(t *testing.T) {
 	err := ExecuteSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil)
 	if !errors.Is(err, context.Canceled) || attempts != 1 {
 		t.Fatalf("canceled retry backoff: attempts=%d err=%v, want 1/context.Canceled", attempts, err)
+	}
+}
+
+func TestRequestOptionsSlogLogger(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"message":"transient"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"ok":true}}`)
+	}))
+	defer server.Close()
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	ctx := WithRequestOptions(t.Context(), RequestOptions{Logger: logger})
+	if err := ExecuteSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, `"msg":"rsc transient request failure"`) || !strings.Contains(logged, `"attempt":1`) || !strings.Contains(logged, `"attempts":3`) {
+		t.Fatalf("expected structured slog retry record, got: %s", logged)
 	}
 }
 

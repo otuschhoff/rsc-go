@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -295,7 +296,7 @@ func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoi
 			}
 			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 				if IsNotFoundError(err) {
-					logf(ctx, "rsc sla: fileset source type %s not found: %v", root, err)
+					logEvent(ctx, slog.LevelDebug, "rsc sla fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
 					break
 				}
 				return nil, err
@@ -389,7 +390,7 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 		}
 		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"slaIDs": []string{slaID}, "after": after}, &response, slaRetryAttempts); err != nil {
 			if IsNotFoundError(err) {
-				logf(ctx, "rsc sla: protected objects unavailable: %v", err)
+				logEvent(ctx, slog.LevelDebug, "rsc sla protected objects unavailable", slog.Any("error", err))
 				break
 			}
 			return nil, err
@@ -500,7 +501,7 @@ func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, end
 	}
 	if err := ExecuteSLAGraphQL(ctx, client, endpoint, nasObjectQuery, &nasObjectResponse); err != nil {
 		if IsNotFoundError(err) {
-			logf(ctx, "rsc sla: NAS systems or namespaces unavailable: %v", err)
+			logEvent(ctx, slog.LevelDebug, "rsc sla NAS systems or namespaces unavailable", slog.Any("error", err))
 			return assignments, nil
 		}
 		return nil, err
