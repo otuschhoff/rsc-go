@@ -190,21 +190,67 @@ func FetchSLAAssignments(ctx context.Context, client *http.Client, endpoint, sla
 	return FetchSLAAssignmentsWithNAS(ctx, client, endpoint, slaID, slaName, sources)
 }
 
-// FetchSLAAssignmentsWithNAS uses primary-fileset configured/effective matches
-// for NAS assignments. sources must be a complete inventory from
-// FetchNASFilesetSources; nil fetches it rather than implying empty coverage.
-func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoint, slaID, slaName string, sources []NASFilesetSource) ([]SLAAssignment, error) {
+type slaFilesetTemplateSet struct {
+	root      string
+	templates []slaFilesetTemplateGQL
+}
+
+type slaAssignmentInventory struct {
+	filesetSets []slaFilesetTemplateSet
+	nasSources  []NASFilesetSource
+	nasSystems  []nasSystemGQLNode
+	nasNS       []nasNamespaceGQLNode
+}
+
+func fetchSLAAssignmentInventory(ctx context.Context, client *http.Client, endpoint string, sources []NASFilesetSource) (slaAssignmentInventory, error) {
 	if sources == nil {
 		var err error
 		sources, err = FetchNASFilesetSources(ctx, client, endpoint)
 		if err != nil {
-			return nil, err
+			return slaAssignmentInventory{}, err
 		}
 	}
+	filesetSets := make([]slaFilesetTemplateSet, 0, 2)
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux} {
+		templates, err := fetchSLAFilesetTemplatesForRoot(ctx, client, endpoint, root)
+		if err != nil {
+			return slaAssignmentInventory{}, err
+		}
+		filesetSets = append(filesetSets, slaFilesetTemplateSet{root: root, templates: templates})
+	}
+	systems, err := fetchAllNASSystems(ctx, client, endpoint)
+	if err != nil {
+		return slaAssignmentInventory{}, err
+	}
+	namespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
+	if err != nil {
+		return slaAssignmentInventory{}, err
+	}
+	return slaAssignmentInventory{
+		filesetSets: filesetSets,
+		nasSources:  sources,
+		nasSystems:  systems,
+		nasNS:       namespaces,
+	}, nil
+}
 
-	assignments, err := fetchSLAFilesetAssignments(ctx, client, endpoint, slaID)
+// FetchSLAAssignmentsWithNAS uses primary-fileset configured/effective matches
+// for NAS assignments. sources must be a complete inventory from
+// FetchNASFilesetSources; nil fetches it rather than implying empty coverage.
+func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoint, slaID, slaName string, sources []NASFilesetSource) ([]SLAAssignment, error) {
+	inv, err := fetchSLAAssignmentInventory(ctx, client, endpoint, sources)
 	if err != nil {
 		return nil, err
+	}
+	return fetchSLAAssignmentsWithInventory(ctx, client, endpoint, slaID, slaName, inv)
+}
+
+func fetchSLAAssignmentsWithInventory(ctx context.Context, client *http.Client, endpoint, slaID, slaName string, inv slaAssignmentInventory) ([]SLAAssignment, error) {
+	var assignments []SLAAssignment
+	for _, set := range inv.filesetSets {
+		for _, template := range set.templates {
+			assignments = appendSLAFilesetTemplateMatches(assignments, set.root, slaID, template)
+		}
 	}
 
 	protected, err := fetchSLAProtectedObjectAssignments(ctx, client, endpoint, slaID)
@@ -214,12 +260,8 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 	assignments = append(assignments, protected...)
 
 	nasSources := make(map[string]NASSourceMatch)
-	assignments = appendNASFilesetAssignments(assignments, nasSources, sources, slaID, slaName)
-
-	assignments, err = appendSLANASObjectAssignments(ctx, client, endpoint, assignments, slaID, slaName)
-	if err != nil {
-		return nil, err
-	}
+	assignments = appendNASFilesetAssignments(assignments, nasSources, inv.nasSources, slaID, slaName)
+	assignments = appendSLANASObjectMatches(assignments, inv.nasSystems, inv.nasNS, slaID, slaName)
 
 	for index := range assignments {
 		if assignments[index].Host != "" || !strings.EqualFold(assignments[index].Kind, "NAS_FILESET") {
@@ -309,10 +351,10 @@ func appendSLAFilesetTemplateMatches(dst []SLAAssignment, root, slaID string, te
 	return dst
 }
 
-func fetchSLAFilesetAssignmentsForRoot(ctx context.Context, client *http.Client, endpoint, root, slaID string) ([]SLAAssignment, error) {
+func fetchSLAFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]slaFilesetTemplateGQL, error) {
 	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
 	query := fmt.Sprintf(queryTemplate, root)
-	var assignments []SLAAssignment
+	var templates []slaFilesetTemplateGQL
 	var after *string
 	seenCursors := make(map[string]bool)
 	for pages := 0; ; pages++ {
@@ -333,35 +375,21 @@ func fetchSLAFilesetAssignmentsForRoot(ctx context.Context, client *http.Client,
 		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
 			if IsNotFoundError(err) {
 				logEvent(ctx, slog.LevelDebug, "rsc sla fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
-				return assignments, nil
+				return templates, nil
 			}
 			return nil, err
 		}
-		for _, template := range response.Data.FilesetTemplates.Nodes {
-			assignments = appendSLAFilesetTemplateMatches(assignments, root, slaID, template)
-		}
+		templates = append(templates, response.Data.FilesetTemplates.Nodes...)
 		pageInfo := response.Data.FilesetTemplates.PageInfo
 		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA fileset assignment")
 		if err != nil {
 			return nil, err
 		}
 		if !more {
-			return assignments, nil
+			return templates, nil
 		}
 		after = next
 	}
-}
-
-func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
-	var assignments []SLAAssignment
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux} {
-		rows, err := fetchSLAFilesetAssignmentsForRoot(ctx, client, endpoint, root, slaID)
-		if err != nil {
-			return nil, err
-		}
-		assignments = append(assignments, rows...)
-	}
-	return assignments, nil
 }
 
 type protectedObjectGQLNode struct {
@@ -483,15 +511,7 @@ func appendNASFilesetAssignments(assignments []SLAAssignment, nasSources map[str
 	return assignments
 }
 
-func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, endpoint string, assignments []SLAAssignment, slaID, slaName string) ([]SLAAssignment, error) {
-	systems, err := fetchAllNASSystems(ctx, client, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	namespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
-	if err != nil {
-		return nil, err
-	}
+func appendSLANASObjectMatches(assignments []SLAAssignment, systems []nasSystemGQLNode, namespaces []nasNamespaceGQLNode, slaID, slaName string) []SLAAssignment {
 	for _, system := range systems {
 		if MatchesSLAReference(system.EffectiveSLA.ID, system.EffectiveSLA.Name, slaID, slaName) {
 			assignments = append(assignments, SLAAssignment{
@@ -520,7 +540,7 @@ func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, end
 			})
 		}
 	}
-	return assignments, nil
+	return assignments
 }
 
 func NASSourceLookupKeys(assignment SLAAssignment) []string {

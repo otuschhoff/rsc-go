@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.3 - 2026-12-17
+
+- Coalesce duplicate `WorkloadID` targets in `QueryWorkloadSnapshotsParallel` so each unique workload's snapshots are fetched once and mapped onto all matching targets.
+- Hoist estate-wide `nasShares`, Windows/Linux `filesetTemplates`, `nasSystems`, and `nasNamespaces` scans once per `FetchFilesetsForSLA` call via `fetchSLAAssignmentInventory` instead of repeating them for every matched SLA policy.
+- Deduplicate `SearchTerm`, `Volume`, and `path.Base(TargetPath)` in `collectSnapshotSearchTerms`.
+- Propagate `ctx.Err()` instead of swallowing context cancellation from `FetchNASSharesTargets` in `FetchSnapshots`, and guard against a nil context in `runBoundedWorkers`.
+
 ## v0.6.2 - 2026-12-17
 
 - Replace unbounded per-target goroutine fan-out in `QueryWorkloadSnapshotsParallel` and duplicate worker loops in `FetchBackupActivitiesForWorkloads` with a shared bounded worker pool (`runBoundedWorkers`) that cancels remaining work on first error.

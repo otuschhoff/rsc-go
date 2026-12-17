@@ -260,6 +260,9 @@ func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, c
 	if nasErr == nil && len(nasTargets) > 0 {
 		targets = append(targets, nasTargets...)
 	} else if nasErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		logEvent(ctx, slog.LevelDebug, "rsc snapshot NAS shares target fetch unavailable", slog.Any("error", nasErr))
 	}
 
@@ -411,6 +414,9 @@ func clampConcurrency(value, fallback int) int {
 }
 
 func runBoundedWorkers[In, Out any](ctx context.Context, items []In, workers int, fn func(context.Context, In) ([]Out, error)) ([]Out, error) {
+	if ctx == nil {
+		return nil, errors.New("RSC worker pool requires context")
+	}
 	if len(items) == 0 {
 		return nil, ctx.Err()
 	}
@@ -463,13 +469,41 @@ dispatch:
 	return results, nil
 }
 
+type workloadTargetGroup struct {
+	workloadID string
+	targets    []WorkloadSnapshotTarget
+}
+
+func groupWorkloadTargets(targets []WorkloadSnapshotTarget) []workloadTargetGroup {
+	groups := make([]workloadTargetGroup, 0, len(targets))
+	index := make(map[string]int, len(targets))
+	for _, target := range targets {
+		workloadID := strings.TrimSpace(target.WorkloadID)
+		if pos, ok := index[workloadID]; ok {
+			groups[pos].targets = append(groups[pos].targets, target)
+			continue
+		}
+		index[workloadID] = len(groups)
+		groups = append(groups, workloadTargetGroup{
+			workloadID: workloadID,
+			targets:    []WorkloadSnapshotTarget{target},
+		})
+	}
+	return groups
+}
+
 func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
-	return runBoundedWorkers(ctx, targets, clampConcurrency(concurrency, 10), func(ctx context.Context, target WorkloadSnapshotTarget) ([]SnapshotRow, error) {
-		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, target.WorkloadID)
+	groups := groupWorkloadTargets(targets)
+	return runBoundedWorkers(ctx, groups, clampConcurrency(concurrency, 10), func(ctx context.Context, group workloadTargetGroup) ([]SnapshotRow, error) {
+		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, group.workloadID)
 		if err != nil {
 			return nil, err
 		}
-		return buildWorkloadSnapshotRows(ctx, target, snapshotNodes), nil
+		rows := make([]SnapshotRow, 0, len(snapshotNodes)*len(group.targets))
+		for _, target := range group.targets {
+			rows = append(rows, buildWorkloadSnapshotRows(ctx, target, snapshotNodes)...)
+		}
+		return rows, nil
 	})
 }
 
@@ -490,14 +524,15 @@ type ActivitySeriesGQLNode struct {
 
 func collectSnapshotSearchTerms(filters SnapshotFilters) []string {
 	var searchTerms []string
-	if filters.SearchTerm != "" {
-		searchTerms = append(searchTerms, filters.SearchTerm)
+	add := func(term string) {
+		if term != "" && !slices.Contains(searchTerms, term) {
+			searchTerms = append(searchTerms, term)
+		}
 	}
-	if filters.Volume != "" && filters.Volume != filters.SearchTerm {
-		searchTerms = append(searchTerms, filters.Volume)
-	}
-	if filters.TargetPath != "" && filters.TargetPath != filters.SearchTerm {
-		searchTerms = append(searchTerms, path.Base(filters.TargetPath))
+	add(filters.SearchTerm)
+	add(filters.Volume)
+	if filters.TargetPath != "" {
+		add(path.Base(filters.TargetPath))
 	}
 	return searchTerms
 }

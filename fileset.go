@@ -43,13 +43,13 @@ func FetchFilesetsForSLA(ctx context.Context, client *http.Client, endpoint, fil
 	if len(matched) == 0 {
 		return nil, nil
 	}
-	sources, err := FetchNASFilesetSources(ctx, client, endpoint)
+	inv, err := fetchSLAAssignmentInventory(ctx, client, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	var assignments []SLAAssignment
 	for _, policy := range matched {
-		policyAssignments, err := FetchSLAAssignmentsWithNAS(ctx, client, endpoint, policy.ID, policy.Name, sources)
+		policyAssignments, err := fetchSLAAssignmentsWithInventory(ctx, client, endpoint, policy.ID, policy.Name, inv)
 		if err != nil {
 			return nil, err
 		}

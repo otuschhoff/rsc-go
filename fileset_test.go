@@ -94,8 +94,8 @@ func TestNormalizePolicyAssignments(t *testing.T) {
 	}
 }
 
-func TestFetchFilesetsForSLAFetchesNASSourcesOnce(t *testing.T) {
-	var nasCalls atomic.Int32
+func TestFetchFilesetsForSLAFetchesEstateInventoryOnce(t *testing.T) {
+	var nasCalls, templateCalls, systemCalls, namespaceCalls, protectedCalls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
 			Query string `json:"query"`
@@ -112,12 +112,16 @@ func TestFetchFilesetsForSLAFetchesNASSourcesOnce(t *testing.T) {
 			nasCalls.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"nasShares":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(payload.Query, "filesetTemplates"):
+			templateCalls.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"filesetTemplates":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(payload.Query, "protectedObjectsConnection"):
+			protectedCalls.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"protectedObjectsConnection":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(payload.Query, "nasSystems"):
+			systemCalls.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"nasSystems":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		case strings.Contains(payload.Query, "nasNamespaces"):
+			namespaceCalls.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"nasNamespaces":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}`))
 		default:
 			http.Error(w, "unexpected query: "+payload.Query, http.StatusBadRequest)
@@ -128,16 +132,22 @@ func TestFetchFilesetsForSLAFetchesNASSourcesOnce(t *testing.T) {
 	if _, err := FetchFilesetsForSLA(context.Background(), server.Client(), server.URL, "Gold_*"); err != nil {
 		t.Fatalf("FetchFilesetsForSLA(Gold_*): %v", err)
 	}
-	if got := nasCalls.Load(); got != 1 {
-		t.Fatalf("nasShares calls for 2 matching policies = %d, want 1", got)
+	if nasCalls.Load() != 1 || templateCalls.Load() != 2 || systemCalls.Load() != 1 || namespaceCalls.Load() != 1 || protectedCalls.Load() != 2 {
+		t.Fatalf("calls = nas:%d templates:%d systems:%d namespaces:%d protected:%d, want 1/2/1/1/2",
+			nasCalls.Load(), templateCalls.Load(), systemCalls.Load(), namespaceCalls.Load(), protectedCalls.Load())
 	}
 
 	nasCalls.Store(0)
+	templateCalls.Store(0)
+	systemCalls.Store(0)
+	namespaceCalls.Store(0)
+	protectedCalls.Store(0)
 	if _, err := FetchFilesetsForSLA(context.Background(), server.Client(), server.URL, "NoMatch_*"); err != nil {
 		t.Fatalf("FetchFilesetsForSLA(NoMatch_*): %v", err)
 	}
-	if got := nasCalls.Load(); got != 0 {
-		t.Fatalf("nasShares calls for 0 matching policies = %d, want 0", got)
+	if nasCalls.Load() != 0 || templateCalls.Load() != 0 || systemCalls.Load() != 0 || namespaceCalls.Load() != 0 || protectedCalls.Load() != 0 {
+		t.Fatalf("unexpected calls for 0 matching policies: nas:%d templates:%d systems:%d namespaces:%d protected:%d",
+			nasCalls.Load(), templateCalls.Load(), systemCalls.Load(), namespaceCalls.Load(), protectedCalls.Load())
 	}
 }
 

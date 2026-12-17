@@ -867,6 +867,34 @@ func TestApplyBestActivityToSnapshotBinarySearchWindow(t *testing.T) {
 	}
 }
 
+func TestQueryWorkloadSnapshotsParallelCoalescesDuplicateWorkloads(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"snapshotOfASnappableConnection":{"nodes":[{"id":"snap-1","date":"2026-08-15T12:00:00Z"}],"pageInfo":{"hasNextPage":false}}}}`))
+	}))
+	defer server.Close()
+
+	targets := []WorkloadSnapshotTarget{
+		{WorkloadID: "wl-1", InstanceName: "share-a", ExportPoint: "/a", IsNASShare: true},
+		{WorkloadID: " wl-1 ", InstanceName: "share-b", ExportPoint: "/b", IsNASShare: true},
+	}
+	rows, err := QueryWorkloadSnapshotsParallel(t.Context(), server.Client(), server.URL, targets, 4)
+	if err != nil {
+		t.Fatalf("QueryWorkloadSnapshotsParallel: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("workload snapshot RPC calls = %d, want 1", calls)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	if terms := collectSnapshotSearchTerms(SnapshotFilters{Volume: "data", TargetPath: "/vol/data"}); len(terms) != 1 || terms[0] != "data" {
+		t.Fatalf("collectSnapshotSearchTerms = %#v, want [data]", terms)
+	}
+}
+
 func TestFetchRSCSnapshotsGraphQL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
