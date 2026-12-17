@@ -9,9 +9,24 @@ import (
 	"strings"
 )
 
-func FilesetValueIsUnknown(value string) bool {
+func filesetValueIsUnknown(value string) bool {
 	value = strings.TrimSpace(value)
 	return value == "" || strings.EqualFold(value, "unknown")
+}
+
+func normalizePolicyAssignments(rows []SLAAssignment, policy SLAPolicy) {
+	for index := range rows {
+		if rows[index].Kind == "NAS_FILESET" {
+			continue
+		}
+		if strings.TrimSpace(rows[index].ConfiguredSLAName) == "" {
+			rows[index].ConfiguredSLAName = policy.Name
+		}
+		if strings.TrimSpace(rows[index].EffectiveSLAName) == "" || looksLikeSLAID(rows[index].EffectiveSLAName, policy.ID) {
+			rows[index].EffectiveSLAName = policy.Name
+		}
+		rows[index].SLAName = policy.Name
+	}
 }
 
 func FetchFilesetsForSLA(ctx context.Context, client *http.Client, endpoint, filter string) ([]SLAAssignment, error) {
@@ -28,24 +43,13 @@ func FetchFilesetsForSLA(ctx context.Context, client *http.Client, endpoint, fil
 		if err != nil {
 			return nil, err
 		}
-		for index := range policyAssignments {
-			if policyAssignments[index].Kind == "NAS_FILESET" {
-				continue
-			}
-			if strings.TrimSpace(policyAssignments[index].ConfiguredSLAName) == "" {
-				policyAssignments[index].ConfiguredSLAName = policy.Name
-			}
-			if strings.TrimSpace(policyAssignments[index].EffectiveSLAName) == "" || LooksLikeSLAID(policyAssignments[index].EffectiveSLAName, policy.ID) {
-				policyAssignments[index].EffectiveSLAName = policy.Name
-			}
-			policyAssignments[index].SLAName = policy.Name
-		}
+		normalizePolicyAssignments(policyAssignments, policy)
 		assignments = append(assignments, policyAssignments...)
 	}
 	return assignments, nil
 }
 
-func LooksLikeSLAID(value, policyID string) bool {
+func looksLikeSLAID(value, policyID string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), strings.TrimSpace(policyID))
 }
 
@@ -98,65 +102,87 @@ type FilesetTemplate struct {
 	} `json:"descendantConnection"`
 }
 
-func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([]SLAAssignment, error) {
+func appendFilesetTemplateAssignments(dst []SLAAssignment, root string, template FilesetTemplate) ([]SLAAssignment, error) {
+	if template.Descendants.PageInfo.HasNextPage {
+		return nil, fmt.Errorf("RSC fileset template %q has more than 100 descendants; pagination is required", template.Name)
+	}
+	kind := template.ShareType
+	if kind == "" {
+		kind = template.OSType
+	}
+	for _, child := range template.Descendants.Nodes {
+		include, targetHost, targetPath := SplitFilesetPhysicalPath(child.Paths, template.Includes)
+		configured, effective := child.Configured, child.Effective
+		if configured.ID == "" {
+			configured = template.Configured
+		}
+		if effective.ID == "" {
+			effective = template.Effective
+		}
+		cluster := child.Cluster.Name
+		if cluster == "" {
+			cluster = template.Cluster.Name
+		}
+		dst = append(dst, SLAAssignment{
+			Kind: root, Template: template.Name, Instance: child.Name, Include: include,
+			TargetHost: targetHost, Path: targetPath, ShareType: kind, Cluster: cluster,
+			SLAID: configured.ID, SLAName: effective.Name, ConfiguredSLAName: configured.Name, EffectiveSLAName: effective.Name,
+		})
+	}
+	return dst, nil
+}
+
+func fetchFilesetsForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]SLAAssignment, error) {
 	const queryTemplate = `query OpsctlFilesets($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
-	all := []SLAAssignment{}
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		query := fmt.Sprintf(queryTemplate, root)
-		var after *string
-		seenCursors := make(map[string]bool)
-		for pages := 0; ; pages++ {
-			if pages >= maxBoundedPages {
-				return nil, errors.New("RSC fileset pagination exceeded page limit")
-			}
-			var response struct {
-				Data struct {
-					Filesets struct {
-						Nodes    []FilesetTemplate `json:"nodes"`
-						PageInfo struct {
-							EndCursor   *string `json:"endCursor"`
-							HasNextPage bool    `json:"hasNextPage"`
-						} `json:"pageInfo"`
-					} `json:"filesetTemplates"`
-				} `json:"data"`
-			}
-			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
-				return nil, err
-			}
-			for _, template := range response.Data.Filesets.Nodes {
-				if template.Descendants.PageInfo.HasNextPage {
-					return nil, fmt.Errorf("RSC fileset template %q has more than 100 descendants; pagination is required", template.Name)
-				}
-				for _, child := range template.Descendants.Nodes {
-					include, targetHost, targetPath := SplitFilesetPhysicalPath(child.Paths, template.Includes)
-					configured, effective := child.Configured, child.Effective
-					if configured.ID == "" {
-						configured = template.Configured
-					}
-					if effective.ID == "" {
-						effective = template.Effective
-					}
-					cluster := child.Cluster.Name
-					if cluster == "" {
-						cluster = template.Cluster.Name
-					}
-					kind := template.ShareType
-					if kind == "" {
-						kind = template.OSType
-					}
-					all = append(all, SLAAssignment{Kind: root, Template: template.Name, Instance: child.Name, Include: include, TargetHost: targetHost, Path: targetPath, ShareType: kind, Cluster: cluster, SLAID: configured.ID, SLAName: effective.Name, ConfiguredSLAName: configured.Name, EffectiveSLAName: effective.Name})
-				}
-			}
-			pageInfo := response.Data.Filesets.PageInfo
-			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset")
+	query := fmt.Sprintf(queryTemplate, root)
+	var rows []SLAAssignment
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC fileset pagination exceeded page limit")
+		}
+		var response struct {
+			Data struct {
+				Filesets struct {
+					Nodes    []FilesetTemplate `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"filesetTemplates"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			return nil, err
+		}
+		for _, template := range response.Data.Filesets.Nodes {
+			var err error
+			rows, err = appendFilesetTemplateAssignments(rows, root, template)
 			if err != nil {
 				return nil, err
 			}
-			if !more {
-				break
-			}
-			after = next
 		}
+		pageInfo := response.Data.Filesets.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return rows, nil
+		}
+		after = next
+	}
+}
+
+func FetchFilesets(ctx context.Context, client *http.Client, endpoint string) ([]SLAAssignment, error) {
+	all := []SLAAssignment{}
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
+		rows, err := fetchFilesetsForRoot(ctx, client, endpoint, root)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
 	}
 	return all, nil
 }
@@ -187,55 +213,56 @@ func SplitFilesetPhysicalPath(paths []FilesetPath, includes []string) (string, s
 	return include, targetHost, targetPath
 }
 
-func FilterFilesets(rows []SLAAssignment, types []string, sla, svm string, lifs []string, volume, targetPath string, showUnknown bool) []SLAAssignment {
-	patterns := make([]string, 0, len(types))
-	for _, value := range types {
+// FilesetFilters selects fileset assignments by type, SLA, SVM, LIF, volume,
+// target path, and whether rows with unknown type and host are included.
+type FilesetFilters struct {
+	Types       []string
+	SLA         string
+	SVM         string
+	LIFs        []string
+	Volume      string
+	TargetPath  string
+	ShowUnknown bool
+}
+
+func matchesAnyGlob(patterns []string, value string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, pattern := range patterns {
+		if globMatch(pattern, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func FilterFilesets(rows []SLAAssignment, filters FilesetFilters) []SLAAssignment {
+	patterns := make([]string, 0, len(filters.Types))
+	for _, value := range filters.Types {
 		patterns = append(patterns, normalizeWildcardFilter(value))
 	}
-	sla, svm, volume, targetPath = normalizeWildcardFilter(sla), normalizeWildcardFilter(svm), normalizeWildcardFilter(volume), normalizeWildcardFilter(targetPath)
-	lifPatterns := make([]string, 0, len(lifs))
-	for _, lif := range lifs {
+	lifPatterns := make([]string, 0, len(filters.LIFs))
+	for _, lif := range filters.LIFs {
 		lifPatterns = append(lifPatterns, normalizeWildcardFilter(lif))
 	}
+	sla := normalizeWildcardFilter(filters.SLA)
+	svm := normalizeWildcardFilter(filters.SVM)
+	volume := normalizeWildcardFilter(filters.Volume)
+	targetPath := normalizeWildcardFilter(filters.TargetPath)
+
 	result := make([]SLAAssignment, 0, len(rows))
 	for _, row := range rows {
-		if !showUnknown && FilesetValueIsUnknown(row.ShareType) && FilesetValueIsUnknown(FilesetTargetHost(row)) {
+		if !filters.ShowUnknown && filesetValueIsUnknown(row.ShareType) && filesetValueIsUnknown(FilesetTargetHost(row)) {
 			continue
 		}
-		if len(patterns) > 0 {
-			matched := false
-			for _, pattern := range patterns {
-				if globMatch(pattern, row.ShareType) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if sla != "" && !globMatch(sla, row.SLAName) && !globMatch(sla, row.SLAID) {
+		if !matchesAnyGlob(patterns, row.ShareType) || !matchesAnyGlob(lifPatterns, row.TargetHost) {
 			continue
 		}
-		if svm != "" && !globMatch(svm, row.SVM) {
+		if !globMatch(sla, row.SLAName) && !globMatch(sla, row.SLAID) {
 			continue
 		}
-		if len(lifPatterns) > 0 {
-			matched := false
-			for _, pattern := range lifPatterns {
-				if globMatch(pattern, row.TargetHost) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if volume != "" && !globMatch(volume, row.Volume) {
-			continue
-		}
-		if targetPath != "" && !globMatch(targetPath, row.Path) {
+		if !globMatch(svm, row.SVM) || !globMatch(volume, row.Volume) || !globMatch(targetPath, row.Path) {
 			continue
 		}
 		result = append(result, row)

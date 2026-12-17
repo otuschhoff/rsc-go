@@ -17,7 +17,7 @@ type TargetMappingInfo struct {
 	ConsumedBytes int64    `json:"consumed_bytes,omitempty" yaml:"consumed_bytes,omitempty"`
 }
 
-func DerefInt64(ptr *int64) int64 {
+func derefInt64(ptr *int64) int64 {
 	if ptr == nil {
 		return 0
 	}

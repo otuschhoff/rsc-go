@@ -68,14 +68,14 @@ type SnapshotFilters struct {
 func FilterBrokenSnapshots(rows []SnapshotRow) []SnapshotRow {
 	broken := make([]SnapshotRow, 0, len(rows))
 	for _, row := range rows {
-		if IsUnknownSnapshotTarget(row.TargetHost) || IsUnknownSnapshotTarget(row.Volume) {
+		if isUnknownSnapshotTarget(row.TargetHost) || isUnknownSnapshotTarget(row.Volume) {
 			broken = append(broken, row)
 		}
 	}
 	return broken
 }
 
-func IsUnknownSnapshotTarget(value string) bool {
+func isUnknownSnapshotTarget(value string) bool {
 	value = strings.TrimSpace(value)
 	return value == "" || value == "-" || strings.EqualFold(value, "unknown")
 }
@@ -168,82 +168,92 @@ type WorkloadSnapshotTarget struct {
 	IsNASShare   bool
 }
 
-func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, concurrency int) ([]SnapshotRow, error) {
-	const queryTemplate = `query OpsctlFilesetSnapshots($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+func appendFilesetSnapshotTargets(dst []WorkloadSnapshotTarget, template SnapshotGQLTemplate) []WorkloadSnapshotTarget {
+	shareType := template.ShareType
+	if shareType == "" {
+		shareType = template.OSType
+	}
+	for _, descendant := range template.Descendants.Nodes {
+		if strings.TrimSpace(descendant.ID) == "" {
+			continue
+		}
+		configured, effective := descendant.ConfiguredSLADomain, descendant.EffectiveSLADomain
+		if configured.ID == "" {
+			configured = template.ConfiguredSLADomain
+		}
+		if effective.ID == "" {
+			effective = template.EffectiveSLADomain
+		}
+		cluster := descendant.Cluster.Name
+		if cluster == "" {
+			cluster = template.Cluster.Name
+		}
+		dst = append(dst, WorkloadSnapshotTarget{
+			WorkloadID:   descendant.ID,
+			TemplateName: template.Name,
+			InstanceName: descendant.Name,
+			Includes:     template.Includes,
+			PhysicalPath: descendant.PhysicalPath,
+			Configured:   configured,
+			Effective:    effective,
+			Cluster:      cluster,
+			ShareType:    shareType,
+		})
+	}
+	return dst
+}
 
+func fetchFilesetSnapshotTargetsForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]WorkloadSnapshotTarget, error) {
+	const queryTemplate = `query OpsctlFilesetSnapshots($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection(first: 100) { nodes { id name physicalPath { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	query := fmt.Sprintf(queryTemplate, root)
+	var targets []WorkloadSnapshotTarget
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC fileset snapshot pagination exceeded page limit")
+		}
+		var response struct {
+			Data struct {
+				Filesets struct {
+					Nodes    []SnapshotGQLTemplate `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"filesetTemplates"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			if IsNotFoundError(err) {
+				logEvent(ctx, slog.LevelDebug, "rsc snapshot fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
+				return targets, nil
+			}
+			return nil, err
+		}
+		for _, template := range response.Data.Filesets.Nodes {
+			targets = appendFilesetSnapshotTargets(targets, template)
+		}
+		pageInfo := response.Data.Filesets.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset snapshot")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return targets, nil
+		}
+		after = next
+	}
+}
+
+func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, concurrency int) ([]SnapshotRow, error) {
 	var targets []WorkloadSnapshotTarget
 	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		query := fmt.Sprintf(queryTemplate, root)
-		var after *string
-		seenCursors := make(map[string]bool)
-		for pages := 0; ; pages++ {
-			if pages >= maxBoundedPages {
-				return nil, errors.New("RSC fileset snapshot pagination exceeded page limit")
-			}
-			var response struct {
-				Data struct {
-					Filesets struct {
-						Nodes    []SnapshotGQLTemplate `json:"nodes"`
-						PageInfo struct {
-							EndCursor   *string `json:"endCursor"`
-							HasNextPage bool    `json:"hasNextPage"`
-						} `json:"pageInfo"`
-					} `json:"filesetTemplates"`
-				} `json:"data"`
-			}
-			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
-				if IsNotFoundError(err) {
-					logEvent(ctx, slog.LevelDebug, "rsc snapshot fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
-					break
-				}
-				return nil, err
-			}
-
-			for _, template := range response.Data.Filesets.Nodes {
-				for _, descendant := range template.Descendants.Nodes {
-					if strings.TrimSpace(descendant.ID) == "" {
-						continue
-					}
-					configured, effective := descendant.ConfiguredSLADomain, descendant.EffectiveSLADomain
-					if configured.ID == "" {
-						configured = template.ConfiguredSLADomain
-					}
-					if effective.ID == "" {
-						effective = template.EffectiveSLADomain
-					}
-					cluster := descendant.Cluster.Name
-					if cluster == "" {
-						cluster = template.Cluster.Name
-					}
-					shareType := template.ShareType
-					if shareType == "" {
-						shareType = template.OSType
-					}
-
-					targets = append(targets, WorkloadSnapshotTarget{
-						WorkloadID:   descendant.ID,
-						TemplateName: template.Name,
-						InstanceName: descendant.Name,
-						Includes:     template.Includes,
-						PhysicalPath: descendant.PhysicalPath,
-						Configured:   configured,
-						Effective:    effective,
-						Cluster:      cluster,
-						ShareType:    shareType,
-					})
-				}
-			}
-
-			pageInfo := response.Data.Filesets.PageInfo
-			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset snapshot")
-			if err != nil {
-				return nil, err
-			}
-			if !more {
-				break
-			}
-			after = next
+		rows, err := fetchFilesetSnapshotTargetsForRoot(ctx, client, endpoint, root)
+		if err != nil {
+			return nil, err
 		}
+		targets = append(targets, rows...)
 	}
 
 	nasTargets, nasErr := FetchNASSharesTargets(ctx, client, endpoint)
@@ -325,110 +335,116 @@ func FetchNASSharesTargets(ctx context.Context, client *http.Client, endpoint st
 	return targets, nil
 }
 
+func buildWorkloadSnapshotRow(ctx context.Context, t WorkloadSnapshotTarget, targetHost, targetPath string, snapNode SnapshotGQLNode) SnapshotRow {
+	snapDate, dateErr := ParseSnapshotDate(snapNode.Date)
+	if dateErr != nil {
+		logEvent(ctx, slog.LevelWarn, "rsc snapshot ignoring malformed date", slog.String("snapshot_id", snapNode.ID), slog.Any("error", dateErr))
+	}
+	snapDuration := ParseDuration(snapNode.BackupDuration)
+	if snapDuration == 0 {
+		snapDuration = ParseDuration(snapNode.TimeTaken)
+	}
+	slaName := snapNode.SLADomain.Name
+	if slaName == "" {
+		slaName = t.Effective.Name
+	}
+	if slaName == "" {
+		slaName = t.Configured.Name
+	}
+	var archLocs []string
+	for _, loc := range snapNode.ArchivalLocationInfo {
+		if loc.Name != "" {
+			archLocs = append(archLocs, loc.Name)
+		}
+	}
+	return SnapshotRow{
+		ID:                strings.TrimSpace(snapNode.ID),
+		WorkloadID:        strings.TrimSpace(t.WorkloadID),
+		Date:              snapDate,
+		Size:              GetSnapshotSize(snapNode),
+		Duration:          snapDuration,
+		Storage:           DetermineSnapshotStorage(snapNode),
+		Path:              targetPath,
+		TargetHost:        targetHost,
+		SLAName:           strings.TrimSpace(slaName),
+		ConfiguredSLAName: strings.TrimSpace(t.Configured.Name),
+		EffectiveSLAName:  strings.TrimSpace(t.Effective.Name),
+		ShareType:         strings.TrimSpace(t.ShareType),
+		Template:          strings.TrimSpace(t.TemplateName),
+		Instance:          strings.TrimSpace(t.InstanceName),
+		Cluster:           strings.TrimSpace(t.Cluster),
+		IsArchived:        snapNode.IsArchived,
+		IsLocal:           snapNode.IsLocal,
+		IsOnDemand:        snapNode.IsOnDemand,
+		CloudState:        strings.TrimSpace(snapNode.CloudState),
+		IndexState:        strings.TrimSpace(snapNode.IndexState),
+		ArchivalLocations: archLocs,
+	}
+}
+
+func buildWorkloadSnapshotRows(ctx context.Context, t WorkloadSnapshotTarget, snapshotNodes []SnapshotGQLNode) []SnapshotRow {
+	var targetHost, targetPath string
+	if t.IsNASShare {
+		targetPath = strings.TrimSpace(t.ExportPoint)
+		if targetPath == "" {
+			targetPath = strings.TrimSpace(t.InstanceName)
+		}
+		targetHost = strings.TrimSpace(t.HostAddress)
+	} else {
+		_, targetHost, targetPath = SplitFilesetPhysicalPath(t.PhysicalPath, t.Includes)
+	}
+	rows := make([]SnapshotRow, 0, len(snapshotNodes))
+	for _, snapNode := range snapshotNodes {
+		rows = append(rows, buildWorkloadSnapshotRow(ctx, t, targetHost, targetPath, snapNode))
+	}
+	return rows
+}
+
+func clampConcurrency(value, fallback int) int {
+	if value <= 0 {
+		value = fallback
+	}
+	if value > maxWorkerConcurrency {
+		return maxWorkerConcurrency
+	}
+	return value
+}
+
 func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
-	if concurrency <= 0 {
-		concurrency = 10
-	}
-	if concurrency > maxWorkerConcurrency {
-		concurrency = maxWorkerConcurrency
-	}
-	sem := make(chan struct{}, concurrency)
+	sem := make(chan struct{}, clampConcurrency(concurrency, 10))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var firstErr error
 	var allSnapshots []SnapshotRow
+
+	runTarget := func(t WorkloadSnapshotTarget) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return
+		}
+		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, t.WorkloadID)
+		if err != nil {
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			mu.Unlock()
+			return
+		}
+		rows := buildWorkloadSnapshotRows(ctx, t, snapshotNodes)
+		mu.Lock()
+		allSnapshots = append(allSnapshots, rows...)
+		mu.Unlock()
+	}
 
 	for _, target := range targets {
 		if ctx.Err() != nil {
 			break
 		}
 		t := target
-		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-
-			snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, t.WorkloadID)
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
-				return
-			}
-
-			var targetHost, targetPath string
-			if t.IsNASShare {
-				targetPath = strings.TrimSpace(t.ExportPoint)
-				if targetPath == "" {
-					targetPath = strings.TrimSpace(t.InstanceName)
-				}
-				targetHost = strings.TrimSpace(t.HostAddress)
-			} else {
-				_, targetHost, targetPath = SplitFilesetPhysicalPath(t.PhysicalPath, t.Includes)
-			}
-
-			rows := make([]SnapshotRow, 0, len(snapshotNodes))
-			for _, snapNode := range snapshotNodes {
-				snapDate, dateErr := ParseSnapshotDate(snapNode.Date)
-				if dateErr != nil {
-					logEvent(ctx, slog.LevelWarn, "rsc snapshot ignoring malformed date", slog.String("snapshot_id", snapNode.ID), slog.Any("error", dateErr))
-				}
-				snapSize := GetSnapshotSize(snapNode)
-				snapDuration := ParseDuration(snapNode.BackupDuration)
-				if snapDuration == 0 {
-					snapDuration = ParseDuration(snapNode.TimeTaken)
-				}
-				storage := DetermineSnapshotStorage(snapNode)
-
-				slaName := snapNode.SLADomain.Name
-				if slaName == "" {
-					slaName = t.Effective.Name
-				}
-				if slaName == "" {
-					slaName = t.Configured.Name
-				}
-
-				var archLocs []string
-				for _, loc := range snapNode.ArchivalLocationInfo {
-					if loc.Name != "" {
-						archLocs = append(archLocs, loc.Name)
-					}
-				}
-
-				rows = append(rows, SnapshotRow{
-					ID:                strings.TrimSpace(snapNode.ID),
-					WorkloadID:        strings.TrimSpace(t.WorkloadID),
-					Date:              snapDate,
-					Size:              snapSize,
-					Duration:          snapDuration,
-					Storage:           storage,
-					Path:              targetPath,
-					TargetHost:        targetHost,
-					SLAName:           strings.TrimSpace(slaName),
-					ConfiguredSLAName: strings.TrimSpace(t.Configured.Name),
-					EffectiveSLAName:  strings.TrimSpace(t.Effective.Name),
-					ShareType:         strings.TrimSpace(t.ShareType),
-					Template:          strings.TrimSpace(t.TemplateName),
-					Instance:          strings.TrimSpace(t.InstanceName),
-					Cluster:           strings.TrimSpace(t.Cluster),
-					IsArchived:        snapNode.IsArchived,
-					IsLocal:           snapNode.IsLocal,
-					IsOnDemand:        snapNode.IsOnDemand,
-					CloudState:        strings.TrimSpace(snapNode.CloudState),
-					IndexState:        strings.TrimSpace(snapNode.IndexState),
-					ArchivalLocations: archLocs,
-				})
-			}
-
-			mu.Lock()
-			allSnapshots = append(allSnapshots, rows...)
-			mu.Unlock()
-		})
+		wg.Go(func() { runTarget(t) })
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -455,12 +471,8 @@ type ActivitySeriesGQLNode struct {
 	WorkloadID         string    `json:"-"`
 }
 
-func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Client, endpoint string, rows []SnapshotRow, filters SnapshotFilters, maxResults, concurrency int) ([]SnapshotRow, error) {
-	if len(rows) == 0 {
-		return rows, nil
-	}
-
-	searchTerms := []string{}
+func collectSnapshotSearchTerms(filters SnapshotFilters) []string {
+	var searchTerms []string
 	if filters.SearchTerm != "" {
 		searchTerms = append(searchTerms, filters.SearchTerm)
 	}
@@ -470,6 +482,59 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 	if filters.TargetPath != "" && filters.TargetPath != filters.SearchTerm {
 		searchTerms = append(searchTerms, path.Base(filters.TargetPath))
 	}
+	return searchTerms
+}
+
+func appendUniqueActivities(dst []ActivitySeriesGQLNode, seen map[string]struct{}, items []ActivitySeriesGQLNode) []ActivitySeriesGQLNode {
+	for _, act := range items {
+		actID := fmt.Sprintf("%v", act.ID)
+		if actID == "" {
+			actID = act.ActivitySeriesID
+		}
+		if _, exists := seen[actID]; !exists {
+			seen[actID] = struct{}{}
+			dst = append(dst, act)
+		}
+	}
+	return dst
+}
+
+func applyBestActivityToSnapshot(row *SnapshotRow, activities []ActivitySeriesGQLNode) {
+	var bestAct *ActivitySeriesGQLNode
+	var bestDiff time.Duration = math.MaxInt64
+	for j := range activities {
+		act := &activities[j]
+		if !MatchActivityToSnapshot(*row, *act) {
+			continue
+		}
+		diff := act.StartTime.Sub(row.Date)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff < bestDiff {
+			bestDiff = diff
+			bestAct = act
+		}
+	}
+	if bestAct == nil {
+		return
+	}
+	if bestAct.LastUpdated.After(bestAct.StartTime) {
+		row.Duration = bestAct.LastUpdated.Sub(bestAct.StartTime)
+	}
+	if bestAct.LogicalSize > 0 {
+		row.Size = bestAct.LogicalSize
+	} else if bestAct.DataTransferred > 0 {
+		row.Size = bestAct.DataTransferred
+	}
+}
+
+func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Client, endpoint string, rows []SnapshotRow, filters SnapshotFilters, maxResults, concurrency int) ([]SnapshotRow, error) {
+	if len(rows) == 0 {
+		return rows, nil
+	}
+
+	searchTerms := collectSnapshotSearchTerms(filters)
 	var allActivities []ActivitySeriesGQLNode
 	seenIDs := make(map[string]struct{})
 
@@ -492,50 +557,13 @@ func EnrichSnapshotsWithBackupActivities(ctx context.Context, client *http.Clien
 		if err != nil {
 			return nil, fmt.Errorf("query backup activities for %q: %w", term, err)
 		}
-		for _, act := range activities {
-			actID := fmt.Sprintf("%v", act.ID)
-			if actID == "" {
-				actID = act.ActivitySeriesID
-			}
-			if _, exists := seenIDs[actID]; !exists {
-				seenIDs[actID] = struct{}{}
-				allActivities = append(allActivities, act)
-			}
-		}
+		allActivities = appendUniqueActivities(allActivities, seenIDs, activities)
 	}
 
 	logEvent(ctx, slog.LevelDebug, "rsc snapshot collected backup activity series", slog.Int("count", len(allActivities)))
 
 	for i := range rows {
-		row := &rows[i]
-		var bestAct *ActivitySeriesGQLNode
-		var bestDiff time.Duration = math.MaxInt64
-
-		for j := range allActivities {
-			act := &allActivities[j]
-			if !MatchActivityToSnapshot(*row, *act) {
-				continue
-			}
-			diff := act.StartTime.Sub(row.Date)
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff < bestDiff {
-				bestDiff = diff
-				bestAct = act
-			}
-		}
-
-		if bestAct != nil {
-			if bestAct.LastUpdated.After(bestAct.StartTime) {
-				row.Duration = bestAct.LastUpdated.Sub(bestAct.StartTime)
-			}
-			if bestAct.LogicalSize > 0 {
-				row.Size = bestAct.LogicalSize
-			} else if bestAct.DataTransferred > 0 {
-				row.Size = bestAct.DataTransferred
-			}
-		}
+		applyBestActivityToSnapshot(&rows[i], allActivities)
 	}
 
 	return rows, nil
@@ -559,12 +587,7 @@ func UniqueSnapshotWorkloadIDs(rows []SnapshotRow) []string {
 }
 
 func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client, endpoint string, workloadIDs []string, maxResults, concurrency int) ([]ActivitySeriesGQLNode, error) {
-	if concurrency < 1 {
-		concurrency = 1
-	}
-	if concurrency > maxWorkerConcurrency {
-		concurrency = maxWorkerConcurrency
-	}
+	workers := clampConcurrency(concurrency, 1)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -574,37 +597,31 @@ func FetchBackupActivitiesForWorkloads(ctx context.Context, client *http.Client,
 	var activities []ActivitySeriesGQLNode
 	var firstErr error
 
-	for range concurrency {
-		wg.Go(func() {
-			for workloadID := range jobs {
-				workloadActivities, err := FetchBackupActivitySeries(ctx, client, endpoint, "", workloadID, maxResults)
-				if err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("query backup activities for workload %q: %w", workloadID, err)
-						cancel()
-					}
-					mu.Unlock()
-					continue
-				}
-				for i := range workloadActivities {
-					workloadActivities[i].WorkloadID = workloadID
-				}
+	runWorker := func() {
+		for workloadID := range jobs {
+			workloadActivities, err := FetchBackupActivitySeries(ctx, client, endpoint, "", workloadID, maxResults)
+			if err != nil {
 				mu.Lock()
-				activities = append(activities, workloadActivities...)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("query backup activities for workload %q: %w", workloadID, err)
+					cancel()
+				}
 				mu.Unlock()
+				continue
 			}
-		})
-	}
-
-sendJobs:
-	for _, workloadID := range workloadIDs {
-		select {
-		case jobs <- workloadID:
-		case <-ctx.Done():
-			break sendJobs
+			for i := range workloadActivities {
+				workloadActivities[i].WorkloadID = workloadID
+			}
+			mu.Lock()
+			activities = append(activities, workloadActivities...)
+			mu.Unlock()
 		}
 	}
+	for range workers {
+		wg.Go(runWorker)
+	}
+
+	dispatchWorkloadIDs(ctx, jobs, workloadIDs)
 	close(jobs)
 	wg.Wait()
 	if firstErr != nil {
@@ -614,6 +631,16 @@ sendJobs:
 		return nil, err
 	}
 	return activities, nil
+}
+
+func dispatchWorkloadIDs(ctx context.Context, jobs chan<- string, workloadIDs []string) {
+	for _, workloadID := range workloadIDs {
+		select {
+		case jobs <- workloadID:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoint, searchTerm, workloadID string, maxResults int) ([]ActivitySeriesGQLNode, error) {
@@ -665,6 +692,15 @@ func FetchBackupActivitySeries(ctx context.Context, client *http.Client, endpoin
 	return activities, nil
 }
 
+func containsLowerAny(haystack string, needles ...string) bool {
+	for _, needle := range needles {
+		if needle != "" && strings.Contains(haystack, strings.ToLower(needle)) {
+			return true
+		}
+	}
+	return false
+}
+
 func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 	if snap.Date.IsZero() || act.StartTime.IsZero() {
 		return false
@@ -676,31 +712,27 @@ func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 	if diff > activityMatchWindow {
 		return false
 	}
-
 	if snap.WorkloadID != "" && act.WorkloadID == snap.WorkloadID {
 		return true
 	}
-	lowerObjectID := strings.ToLower(act.ObjectID)
-	if snap.WorkloadID != "" && strings.Contains(lowerObjectID, strings.ToLower(snap.WorkloadID)) {
+	if containsLowerAny(strings.ToLower(act.ObjectID), snap.WorkloadID, snap.ID) {
 		return true
 	}
-	lowerObjectName := strings.ToLower(act.ObjectName)
-	if snap.Volume != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Volume)) {
-		return true
+	return containsLowerAny(strings.ToLower(act.ObjectName), snap.Volume, snap.Path, snap.Instance, snap.Template)
+}
+
+func normalizeWorkloadSnapshotNode(node SnapshotGQLNode) SnapshotGQLNode {
+	node.IsLocal = node.IsLocal || len(node.LocalLocations) > 0
+	node.IsArchived = node.IsArchived || len(node.ArchivalLocations) > 0
+	node.IsReplica = node.IsReplica || len(node.ReplicationLocations) > 0
+	if len(node.ArchivalLocationInfo) == 0 {
+		for _, location := range node.ArchivalLocations {
+			node.ArchivalLocationInfo = append(node.ArchivalLocationInfo, SnapshotGQLArchivalLocation{
+				Name: location.Name, LocationID: location.ID,
+			})
+		}
 	}
-	if snap.Path != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Path)) {
-		return true
-	}
-	if snap.Instance != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Instance)) {
-		return true
-	}
-	if snap.Template != "" && strings.Contains(lowerObjectName, strings.ToLower(snap.Template)) {
-		return true
-	}
-	if snap.ID != "" && strings.Contains(lowerObjectID, strings.ToLower(snap.ID)) {
-		return true
-	}
-	return false
+	return node
 }
 
 func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoint, workloadID string) ([]SnapshotGQLNode, error) {
@@ -730,17 +762,7 @@ func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoin
 			return nil, errors.New("RSC workload snapshot response is incomplete")
 		}
 		for _, node := range response.Data.Snapshots.Nodes {
-			node.IsLocal = node.IsLocal || len(node.LocalLocations) > 0
-			node.IsArchived = node.IsArchived || len(node.ArchivalLocations) > 0
-			node.IsReplica = node.IsReplica || len(node.ReplicationLocations) > 0
-			if len(node.ArchivalLocationInfo) == 0 {
-				for _, location := range node.ArchivalLocations {
-					node.ArchivalLocationInfo = append(node.ArchivalLocationInfo, SnapshotGQLArchivalLocation{
-						Name: location.Name, LocationID: location.ID,
-					})
-				}
-			}
-			snapshots = append(snapshots, node)
+			snapshots = append(snapshots, normalizeWorkloadSnapshotNode(node))
 		}
 		if !*response.Data.Snapshots.PageInfo.HasNextPage {
 			break
@@ -771,25 +793,22 @@ func GetSnapshotSize(node SnapshotGQLNode) int64 {
 	return 0
 }
 
+func snapshotArchivalMigrating(infos []SnapshotGQLArchivalLocation) bool {
+	for _, loc := range infos {
+		for _, raw := range [2]string{loc.Status, loc.TieringState} {
+			s := strings.ToLower(strings.TrimSpace(raw))
+			if strings.Contains(s, "migrat") || strings.Contains(s, "tier") || strings.Contains(s, "progress") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func DetermineSnapshotStorage(node SnapshotGQLNode) string {
 	cloudState := strings.ToUpper(strings.TrimSpace(node.CloudState))
-	var locStatuses []string
-	for _, loc := range node.ArchivalLocationInfo {
-		if s := strings.TrimSpace(loc.Status); s != "" {
-			locStatuses = append(locStatuses, strings.ToLower(s))
-		}
-		if s := strings.TrimSpace(loc.TieringState); s != "" {
-			locStatuses = append(locStatuses, strings.ToLower(s))
-		}
-	}
-
-	if cloudState == "MIGRATING" || cloudState == "TIERING" || cloudState == "TIER_IN_PROGRESS" {
+	if cloudState == "MIGRATING" || cloudState == "TIERING" || cloudState == "TIER_IN_PROGRESS" || snapshotArchivalMigrating(node.ArchivalLocationInfo) {
 		return "migrating"
-	}
-	for _, s := range locStatuses {
-		if strings.Contains(s, "migrat") || strings.Contains(s, "tier") || strings.Contains(s, "progress") {
-			return "migrating"
-		}
 	}
 
 	isArchived := node.IsArchived || cloudState == "ARCHIVED" || cloudState == "TIERED" || len(node.ArchivalLocationInfo) > 0 || len(node.ArchivalLocations) > 0
@@ -814,6 +833,13 @@ func DetermineSnapshotStorage(node SnapshotGQLNode) string {
 	return "rubrik"
 }
 
+func unixTimestamp(sec int64) time.Time {
+	if sec > unixMillisThreshold {
+		return time.UnixMilli(sec)
+	}
+	return time.Unix(sec, 0)
+}
+
 func ParseSnapshotDate(val any) (time.Time, error) {
 	if val == nil {
 		return time.Time{}, nil
@@ -822,86 +848,74 @@ func ParseSnapshotDate(val any) (time.Time, error) {
 	case time.Time:
 		return v, nil
 	case string:
-		v = strings.TrimSpace(v)
-		if v == "" || v == "-" {
-			return time.Time{}, nil
-		}
-		layouts := [...]string{
-			time.RFC3339Nano,
-			time.RFC3339,
-			"2006-01-02T15:04:05.999999999Z07:00",
-			"2006-01-02T15:04:05.999999999",
-			"2006-01-02T15:04:05",
-			"2006-01-02 15:04:05",
-			"2006-01-02 15:04",
-			"2006-01-02",
-		}
-		for _, layout := range layouts {
-			if t, err := time.Parse(layout, v); err == nil {
-				return t, nil
-			}
-		}
-		if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
-			if sec > unixMillisThreshold {
-				return time.UnixMilli(sec), nil
-			}
-			return time.Unix(sec, 0), nil
-		}
-		return time.Time{}, fmt.Errorf("unrecognized date format: %q", v)
+		return parseSnapshotDateString(v)
 	case float64:
-		sec := int64(v)
-		if sec > unixMillisThreshold {
-			return time.UnixMilli(sec), nil
-		}
-		return time.Unix(sec, 0), nil
+		return unixTimestamp(int64(v)), nil
 	case int64:
-		if v > unixMillisThreshold {
-			return time.UnixMilli(v), nil
-		}
-		return time.Unix(v, 0), nil
+		return unixTimestamp(v), nil
 	case int:
-		iv := int64(v)
-		if iv > unixMillisThreshold {
-			return time.UnixMilli(iv), nil
-		}
-		return time.Unix(iv, 0), nil
+		return unixTimestamp(int64(v)), nil
 	default:
 		return time.Time{}, nil
 	}
 }
 
-func ParseDuration(val any) time.Duration {
-	if val == nil {
-		return 0
+func parseSnapshotDateString(v string) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	if v == "" || v == "-" {
+		return time.Time{}, nil
 	}
+	layouts := [...]string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05.999999999Z07:00",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, v); err == nil {
+			return t, nil
+		}
+	}
+	if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return unixTimestamp(sec), nil
+	}
+	return time.Time{}, fmt.Errorf("unrecognized date format: %q", v)
+}
+
+func durationFromFloat(v float64) time.Duration {
+	if v > unixMillisThreshold {
+		return time.Duration(v)
+	}
+	if v > durationMillisThreshold {
+		return time.Duration(v * float64(time.Millisecond))
+	}
+	return time.Duration(v * float64(time.Second))
+}
+
+func durationFromInt64(v int64) time.Duration {
+	if v > unixMillisThreshold {
+		return time.Duration(v)
+	}
+	if v > durationMillisThreshold {
+		return time.Duration(v) * time.Millisecond
+	}
+	return time.Duration(v) * time.Second
+}
+
+func ParseDuration(val any) time.Duration {
 	switch v := val.(type) {
 	case time.Duration:
 		return v
 	case float64:
-		if v > unixMillisThreshold {
-			return time.Duration(v)
-		}
-		if v > durationMillisThreshold {
-			return time.Duration(v * float64(time.Millisecond))
-		}
-		return time.Duration(v * float64(time.Second))
+		return durationFromFloat(v)
 	case int64:
-		if v > unixMillisThreshold {
-			return time.Duration(v)
-		}
-		if v > durationMillisThreshold {
-			return time.Duration(v) * time.Millisecond
-		}
-		return time.Duration(v) * time.Second
+		return durationFromInt64(v)
 	case int:
-		iv := int64(v)
-		if iv > unixMillisThreshold {
-			return time.Duration(iv)
-		}
-		if iv > durationMillisThreshold {
-			return time.Duration(iv) * time.Millisecond
-		}
-		return time.Duration(iv) * time.Second
+		return durationFromInt64(int64(v))
 	case string:
 		v = strings.TrimSpace(v)
 		if v == "" || v == "-" {
@@ -911,13 +925,13 @@ func ParseDuration(val any) time.Duration {
 			return d
 		}
 		if sec, err := strconv.ParseFloat(v, 64); err == nil {
-			return ParseDuration(sec)
+			return durationFromFloat(sec)
 		}
 	}
 	return 0
 }
 
-var TimeframeRegex = regexp.MustCompile(`^([+-]?\d+)\s*([a-zA-Z]+)?(?:\s+ago)?$`)
+var timeframeRegex = regexp.MustCompile(`^([+-]?\d+)\s*([a-zA-Z]+)?(?:\s+ago)?$`)
 
 func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 	val = strings.TrimSpace(val)
@@ -927,43 +941,14 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 
 	lower := strings.ToLower(val)
 	if lower == "today" {
-		if isEnd {
-			return time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 999999999, now.Location()), nil
-		}
-		return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()), nil
+		return dayBound(now, isEnd), nil
 	}
 	if lower == "yesterday" {
-		yesterday := now.AddDate(0, 0, -1)
-		if isEnd {
-			return time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 23, 59, 59, 999999999, now.Location()), nil
-		}
-		return time.Date(yesterday.Year(), yesterday.Month(), yesterday.Day(), 0, 0, 0, 0, now.Location()), nil
+		return dayBound(now.AddDate(0, 0, -1), isEnd), nil
 	}
 
-	if match := TimeframeRegex.FindStringSubmatch(lower); len(match) == 3 {
-		n, err := strconv.Atoi(match[1])
-		if err == nil {
-			if n < 0 {
-				n = -n
-			}
-			unit := match[2]
-			switch unit {
-			case "d", "day", "days":
-				return now.AddDate(0, 0, -n), nil
-			case "w", "week", "weeks":
-				return now.AddDate(0, 0, -n*daysPerWeek), nil
-			case "mo", "month", "months":
-				return now.AddDate(0, -n, 0), nil
-			case "y", "yr", "year", "years":
-				return now.AddDate(-n, 0, 0), nil
-			case "h", "hr", "hour", "hours":
-				return now.Add(-time.Duration(n) * time.Hour), nil
-			case "m", "min", "mins", "minute", "minutes":
-				return now.Add(-time.Duration(n) * time.Minute), nil
-			case "s", "sec", "secs", "second", "seconds":
-				return now.Add(-time.Duration(n) * time.Second), nil
-			}
-		}
+	if parsed, ok := parseRelativeTimeframe(lower, now); ok {
+		return parsed, nil
 	}
 
 	cleanDur := strings.TrimSuffix(strings.TrimPrefix(lower, "-"), " ago")
@@ -980,10 +965,7 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 	}
 	for _, layout := range dateOnlyLayouts {
 		if t, err := time.Parse(layout, val); err == nil {
-			if isEnd {
-				return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 999999999, time.UTC), nil
-			}
-			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), nil
+			return dayBound(t.UTC(), isEnd), nil
 		}
 	}
 
@@ -1007,8 +989,47 @@ func ParseTimeframe(val string, now time.Time, isEnd bool) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unable to parse timeframe %q (accepted formats: 7d, 24h, 2w, 30d, 2026-08-01, 2026-08-01 15:04:05)", val)
 }
 
+func dayBound(t time.Time, isEnd bool) time.Time {
+	if isEnd {
+		return time.Date(t.Year(), t.Month(), t.Day(), 23, 59, 59, 999999999, t.Location())
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
+func parseRelativeTimeframe(lower string, now time.Time) (time.Time, bool) {
+	match := timeframeRegex.FindStringSubmatch(lower)
+	if len(match) != 3 {
+		return time.Time{}, false
+	}
+	n, err := strconv.Atoi(match[1])
+	if err != nil {
+		return time.Time{}, false
+	}
+	if n < 0 {
+		n = -n
+	}
+	switch match[2] {
+	case "d", "day", "days":
+		return now.AddDate(0, 0, -n), true
+	case "w", "week", "weeks":
+		return now.AddDate(0, 0, -n*daysPerWeek), true
+	case "mo", "month", "months":
+		return now.AddDate(0, -n, 0), true
+	case "y", "yr", "year", "years":
+		return now.AddDate(-n, 0, 0), true
+	case "h", "hr", "hour", "hours":
+		return now.Add(-time.Duration(n) * time.Hour), true
+	case "m", "min", "mins", "minute", "minutes":
+		return now.Add(-time.Duration(n) * time.Minute), true
+	case "s", "sec", "secs", "second", "seconds":
+		return now.Add(-time.Duration(n) * time.Second), true
+	default:
+		return time.Time{}, false
+	}
+}
+
 func EnrichSnapshotsNASSources(rows []SnapshotRow, sources []NASSource) []SnapshotRow {
-	index := make(map[string]NASSourceMatch)
+	index := make(map[string]NASSourceMatch, len(sources))
 	for _, source := range sources {
 		AddNASSource(index, source)
 	}
@@ -1016,16 +1037,18 @@ func EnrichSnapshotsNASSources(rows []SnapshotRow, sources []NASSource) []Snapsh
 		if rows[i].TargetHost != "" && rows[i].Path != "" {
 			continue
 		}
-		if source, ok := LookupNASSource(index, NASSourceKeys(rows[i].Instance, rows[i].Template, rows[i].Path)); ok {
-			if rows[i].TargetHost == "" {
-				rows[i].TargetHost = source.HostAddress
-			}
-			if rows[i].ShareType == "" {
-				rows[i].ShareType = source.ShareType
-			}
-			if rows[i].Path == "" {
-				rows[i].Path = source.ExportPoint
-			}
+		source, ok := LookupNASSource(index, NASSourceKeys(rows[i].Instance, rows[i].Template, rows[i].Path))
+		if !ok {
+			continue
+		}
+		if rows[i].TargetHost == "" {
+			rows[i].TargetHost = source.HostAddress
+		}
+		if rows[i].ShareType == "" {
+			rows[i].ShareType = source.ShareType
+		}
+		if rows[i].Path == "" {
+			rows[i].Path = source.ExportPoint
 		}
 	}
 	return rows
@@ -1052,127 +1075,110 @@ func MatchesSnapshotSearchTerm(row SnapshotRow, term string) bool {
 		row.ShareType,
 	}
 	for _, field := range fields {
-		if strings.TrimSpace(field) == "" {
-			continue
-		}
-		if globMatch(pattern, field) {
+		if strings.TrimSpace(field) != "" && globMatch(pattern, field) {
 			return true
 		}
 	}
-	if row.Path != "" {
-		if globMatch(pattern, path.Base(row.Path)) {
+	if row.Path == "" {
+		return false
+	}
+	if globMatch(pattern, path.Base(row.Path)) {
+		return true
+	}
+	for segment := range strings.SplitSeq(row.Path, "/") {
+		if segment != "" && globMatch(pattern, segment) {
 			return true
-		}
-		for segment := range strings.SplitSeq(row.Path, "/") {
-			if segment != "" && globMatch(pattern, segment) {
-				return true
-			}
 		}
 	}
 	return false
 }
 
-func FilterSnapshots(
-	rows []SnapshotRow,
-	searchTerm string,
-	slaFilter string,
-	volumeFilter string,
-	svmFilter string,
-	since time.Time,
-	till time.Time,
-	typeFilters []string,
-	pathFilter string,
-	storageFilter string,
-	clusterFilter string,
-) []SnapshotRow {
-	typePatterns := make([]string, 0, len(typeFilters))
-	for _, t := range typeFilters {
-		typePatterns = append(typePatterns, normalizeWildcardFilter(t))
-	}
-	slaFilter = strings.TrimSpace(slaFilter)
-	volumeFilter = strings.TrimSpace(volumeFilter)
-	svmFilter = strings.TrimSpace(svmFilter)
-	pathFilter = strings.TrimSpace(pathFilter)
-	storageFilter = strings.TrimSpace(storageFilter)
-	clusterFilter = strings.TrimSpace(clusterFilter)
+type compiledSnapshotFilters struct {
+	searchTerm     string
+	slaPattern     string
+	volumePattern  string
+	volumeLower    string
+	svmPattern     string
+	typePatterns   []string
+	pathPattern    string
+	storagePattern string
+	clusterFilter  string
+	since          time.Time
+	till           time.Time
+}
 
-	var slaPattern, volumePattern, volumeLower, svmPattern, pathPattern, storagePattern string
-	if slaFilter != "" {
-		slaPattern = normalizeWildcardFilter(slaFilter)
+func (f *compiledSnapshotFilters) matchesFields(row SnapshotRow) bool {
+	if f.slaPattern != "" && !globMatch(f.slaPattern, row.SLAName) &&
+		!globMatch(f.slaPattern, row.EffectiveSLAName) &&
+		!globMatch(f.slaPattern, row.ConfiguredSLAName) &&
+		!globMatch(f.slaPattern, row.ID) {
+		return false
 	}
-	if volumeFilter != "" {
-		volumePattern = normalizeWildcardFilter(volumeFilter)
-		volumeLower = strings.ToLower(volumeFilter)
+	if f.volumePattern != "" && !globMatch(f.volumePattern, row.Volume) &&
+		!globMatch(f.volumePattern, path.Base(row.Path)) &&
+		!strings.Contains(strings.ToLower(row.Path), f.volumeLower) {
+		return false
 	}
-	if svmFilter != "" {
-		svmPattern = normalizeWildcardFilter(svmFilter)
+	if f.svmPattern != "" && !globMatch(f.svmPattern, row.SVM) {
+		return false
 	}
-	if pathFilter != "" {
-		pathPattern = normalizeWildcardFilter(pathFilter)
+	return matchesAnyGlob(f.typePatterns, row.ShareType)
+}
+
+func (f *compiledSnapshotFilters) matches(row SnapshotRow) bool {
+	if !MatchesSnapshotSearchTerm(row, f.searchTerm) || !f.matchesFields(row) {
+		return false
 	}
-	if storageFilter != "" {
-		storagePattern = normalizeWildcardFilter(storageFilter)
+	if f.pathPattern != "" && !globMatch(f.pathPattern, row.Path) {
+		return false
+	}
+	if f.storagePattern != "" && !globMatch(f.storagePattern, row.Storage) {
+		return false
+	}
+	if f.clusterFilter != "" && !strings.EqualFold(strings.TrimSpace(row.Cluster), f.clusterFilter) {
+		return false
+	}
+	if !f.since.IsZero() && row.Date.Before(f.since) {
+		return false
+	}
+	return f.till.IsZero() || !row.Date.After(f.till)
+}
+
+func FilterSnapshots(rows []SnapshotRow, filters SnapshotFilters, since, till time.Time) []SnapshotRow {
+	compiled := compiledSnapshotFilters{
+		searchTerm:   filters.SearchTerm,
+		typePatterns: make([]string, 0, len(filters.Types)),
+		since:        since,
+		till:         till,
+	}
+	for _, t := range filters.Types {
+		compiled.typePatterns = append(compiled.typePatterns, normalizeWildcardFilter(t))
+	}
+	if sla := strings.TrimSpace(filters.SLA); sla != "" {
+		compiled.slaPattern = normalizeWildcardFilter(sla)
+	}
+	if vol := strings.TrimSpace(filters.Volume); vol != "" {
+		compiled.volumePattern = normalizeWildcardFilter(vol)
+		compiled.volumeLower = strings.ToLower(vol)
+	}
+	if svm := strings.TrimSpace(filters.SVM); svm != "" {
+		compiled.svmPattern = normalizeWildcardFilter(svm)
+	}
+	if p := strings.TrimSpace(filters.TargetPath); p != "" {
+		compiled.pathPattern = normalizeWildcardFilter(p)
+	}
+	if st := strings.TrimSpace(filters.Storage); st != "" {
+		compiled.storagePattern = normalizeWildcardFilter(st)
+	}
+	if cl := strings.TrimSpace(filters.Cluster); cl != "" && cl != "%" && cl != "*" {
+		compiled.clusterFilter = cl
 	}
 
 	result := make([]SnapshotRow, 0, len(rows))
 	for _, row := range rows {
-		if !MatchesSnapshotSearchTerm(row, searchTerm) {
-			continue
+		if compiled.matches(row) {
+			result = append(result, row)
 		}
-		if slaPattern != "" {
-			if !globMatch(slaPattern, row.SLAName) &&
-				!globMatch(slaPattern, row.EffectiveSLAName) &&
-				!globMatch(slaPattern, row.ConfiguredSLAName) &&
-				!globMatch(slaPattern, row.ID) {
-				continue
-			}
-		}
-		if volumePattern != "" {
-			if !globMatch(volumePattern, row.Volume) &&
-				!globMatch(volumePattern, path.Base(row.Path)) &&
-				!strings.Contains(strings.ToLower(row.Path), volumeLower) {
-				continue
-			}
-		}
-		if svmPattern != "" {
-			if !globMatch(svmPattern, row.SVM) {
-				continue
-			}
-		}
-		if len(typePatterns) > 0 {
-			matched := false
-			for _, pattern := range typePatterns {
-				if globMatch(pattern, row.ShareType) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		if pathPattern != "" {
-			if !globMatch(pathPattern, row.Path) {
-				continue
-			}
-		}
-		if storagePattern != "" {
-			if !globMatch(storagePattern, row.Storage) {
-				continue
-			}
-		}
-		if clusterFilter != "" && clusterFilter != "%" && clusterFilter != "*" {
-			if !strings.EqualFold(strings.TrimSpace(row.Cluster), clusterFilter) {
-				continue
-			}
-		}
-		if !since.IsZero() && row.Date.Before(since) {
-			continue
-		}
-		if !till.IsZero() && row.Date.After(till) {
-			continue
-		}
-		result = append(result, row)
 	}
 	return result
 }

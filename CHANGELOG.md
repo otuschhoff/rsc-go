@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.0 - 2026-12-17
+
+- Clean up public API surface (breaking for legacy wrapper callers):
+  - Replace 11-parameter `FilterSnapshots` with `FilterSnapshots(rows, filters SnapshotFilters, since, till time.Time)`.
+  - Replace 8-parameter `FilterFilesets` with `FilterFilesets(rows, filters FilesetFilters)` using the new `FilesetFilters` struct.
+  - Unexport trivial internal helpers and mutable globals (`DerefInt64`, `UnknownIfEmpty`, `FilesetValueIsUnknown`, `LooksLikeSLAID`, `ExecuteSLAGraphQL`, `SLARetryableStatus`, `IsUnknownSnapshotTarget`, `TimeframeRegex`) and remove obsolete `ClusterFilterArgument`.
+- Refactor all 35 high-complexity functions across the library (`backup_jobs.go`, `backup_monitoring.go`, `client.go`, `cluster_scope.go`, `fileset.go`, `get_cfg.go`, `info.go`, `inventory.go`, `node_stats.go`, `sla.go`, `snapshot.go`, `snapshot_files.go`) along cohesive phase boundaries so `gocognit` (`min-complexity: 15`) passes with zero issues repo-wide.
+
 ## v0.5.8 - 2026-12-17
 
 - Require every requested alias key to be present in `FetchTypeIntrospection`

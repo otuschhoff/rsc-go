@@ -214,7 +214,17 @@ type ConfigDump struct {
 	TargetMappings []TargetMappingConfig   `yaml:"target_mappings,omitempty"`
 }
 
-// filterRSCConfigDumpByCluster filters dump elements to those belonging to clusterName or global.
+func filterByCluster[T any](items []T, clusterOf func(T) string, clusterName string) []T {
+	var out []T
+	for _, item := range items {
+		if c := clusterOf(item); c == "" || strings.EqualFold(c, clusterName) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// FilterConfigDumpByCluster filters dump elements to those belonging to clusterName or global.
 func FilterConfigDumpByCluster(dump ConfigDump, clusterName string) ConfigDump {
 	clusterName = strings.TrimSpace(clusterName)
 	if clusterName == "" {
@@ -222,8 +232,12 @@ func FilterConfigDumpByCluster(dump ConfigDump, clusterName string) ConfigDump {
 	}
 
 	filtered := ConfigDump{
-		SchemaVersion: dump.SchemaVersion,
-		GeneratedAt:   dump.GeneratedAt,
+		SchemaVersion:  dump.SchemaVersion,
+		GeneratedAt:    dump.GeneratedAt,
+		NASShares:      filterByCluster(dump.NASShares, func(s NASShareConfig) string { return s.Cluster }, clusterName),
+		NASSystems:     filterByCluster(dump.NASSystems, func(s NASSystemConfig) string { return s.Cluster }, clusterName),
+		NASNamespaces:  filterByCluster(dump.NASNamespaces, func(n NASNamespaceConfig) string { return n.Cluster }, clusterName),
+		TargetMappings: append([]TargetMappingConfig(nil), dump.TargetMappings...),
 	}
 
 	for _, c := range dump.Clusters {
@@ -233,54 +247,77 @@ func FilterConfigDumpByCluster(dump ConfigDump, clusterName string) ConfigDump {
 	}
 
 	for _, p := range dump.SLAPolicies {
-		if p.Cluster == "" || strings.EqualFold(p.Cluster, clusterName) || strings.EqualFold(p.Kind, "global") {
-			policyCopy := p
-			var assignments []SLAAssignmentConfig
-			for _, a := range p.Assignments {
-				if a.Cluster == "" || strings.EqualFold(a.Cluster, clusterName) {
-					assignments = append(assignments, a)
-				}
-			}
-			policyCopy.Assignments = assignments
-			filtered.SLAPolicies = append(filtered.SLAPolicies, policyCopy)
+		if p.Cluster != "" && !strings.EqualFold(p.Cluster, clusterName) && !strings.EqualFold(p.Kind, "global") {
+			continue
 		}
+		policyCopy := p
+		policyCopy.Assignments = filterByCluster(p.Assignments, func(a SLAAssignmentConfig) string { return a.Cluster }, clusterName)
+		filtered.SLAPolicies = append(filtered.SLAPolicies, policyCopy)
 	}
 
 	for _, f := range dump.Filesets {
-		if f.Cluster == "" || strings.EqualFold(f.Cluster, clusterName) {
-			filesetCopy := f
-			var instances []FilesetInstanceConfig
-			for _, inst := range f.Instances {
-				if inst.Cluster == "" || strings.EqualFold(inst.Cluster, clusterName) {
-					instances = append(instances, inst)
-				}
-			}
-			filesetCopy.Instances = instances
-			filtered.Filesets = append(filtered.Filesets, filesetCopy)
+		if f.Cluster != "" && !strings.EqualFold(f.Cluster, clusterName) {
+			continue
 		}
+		filesetCopy := f
+		filesetCopy.Instances = filterByCluster(f.Instances, func(inst FilesetInstanceConfig) string { return inst.Cluster }, clusterName)
+		filtered.Filesets = append(filtered.Filesets, filesetCopy)
 	}
-
-	for _, s := range dump.NASShares {
-		if s.Cluster == "" || strings.EqualFold(s.Cluster, clusterName) {
-			filtered.NASShares = append(filtered.NASShares, s)
-		}
-	}
-
-	for _, s := range dump.NASSystems {
-		if s.Cluster == "" || strings.EqualFold(s.Cluster, clusterName) {
-			filtered.NASSystems = append(filtered.NASSystems, s)
-		}
-	}
-
-	for _, n := range dump.NASNamespaces {
-		if n.Cluster == "" || strings.EqualFold(n.Cluster, clusterName) {
-			filtered.NASNamespaces = append(filtered.NASNamespaces, n)
-		}
-	}
-
-	filtered.TargetMappings = append(filtered.TargetMappings, dump.TargetMappings...)
 
 	return filtered
+}
+
+func applyClusterHealthConfig(cfg *ClusterConfig, h HealthInfo) {
+	cfg.Status = h.OverallStatus
+	cfg.Connectivity = h.Connectivity
+	cfg.Nodes = make([]ClusterNodeConfig, 0, len(h.Nodes))
+	for _, n := range h.Nodes {
+		cfg.Nodes = append(cfg.Nodes, ClusterNodeConfig{
+			ID:             n.ID,
+			Hostname:       n.Hostname,
+			IPAddress:      n.IPAddress,
+			Status:         n.Status,
+			SubStatus:      n.SubStatus,
+			Classification: n.Classification,
+			Role:           n.Role,
+			HardwareHealth: n.HardwareHealth,
+		})
+	}
+	slices.SortFunc(cfg.Nodes, func(a, b ClusterNodeConfig) int {
+		return compareFold(a.Hostname, b.Hostname)
+	})
+	cfg.Disks = make([]ClusterDiskConfig, 0, len(h.Disks))
+	for _, d := range h.Disks {
+		cfg.Disks = append(cfg.Disks, ClusterDiskConfig{
+			ID:         d.ID,
+			NodeID:     d.NodeID,
+			Path:       d.Path,
+			Status:     d.Status,
+			RaidType:   d.RaidType,
+			RaidStatus: d.RaidStatus,
+			DiskMode:   d.DiskMode,
+			DiskType:   d.DiskType,
+		})
+	}
+	sort.Slice(cfg.Disks, func(i, j int) bool {
+		if cfg.Disks[i].NodeID != cfg.Disks[j].NodeID {
+			return cfg.Disks[i].NodeID < cfg.Disks[j].NodeID
+		}
+		return cfg.Disks[i].Path < cfg.Disks[j].Path
+	})
+}
+
+//nolint:ireturn // generic helper returns the caller-selected concrete cluster metadata struct
+func lookupClusterEntry[T HealthInfo | DFInfo](index map[string]T, name, id string) (T, bool) {
+	if value, ok := index[strings.ToLower(name)]; ok {
+		return value, true
+	}
+	if id != "" {
+		value, ok := index[strings.ToLower(id)]
+		return value, ok
+	}
+	var zero T
+	return zero, false
 }
 
 func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo) []ClusterConfig {
@@ -307,67 +344,25 @@ func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo
 			Version:    info.SoftwareVersion,
 			APIVersion: info.APIVersion,
 		}
-		h, ok := healthMap[strings.ToLower(info.ClusterName)]
-		if !ok && info.ClusterID != "" {
-			h, ok = healthMap[strings.ToLower(info.ClusterID)]
+		if h, ok := lookupClusterEntry(healthMap, info.ClusterName, info.ClusterID); ok {
+			applyClusterHealthConfig(&cfg, h)
 		}
-		if ok {
-			cfg.Status = h.OverallStatus
-			cfg.Connectivity = h.Connectivity
-			for _, n := range h.Nodes {
-				cfg.Nodes = append(cfg.Nodes, ClusterNodeConfig{
-					ID:             n.ID,
-					Hostname:       n.Hostname,
-					IPAddress:      n.IPAddress,
-					Status:         n.Status,
-					SubStatus:      n.SubStatus,
-					Classification: n.Classification,
-					Role:           n.Role,
-					HardwareHealth: n.HardwareHealth,
-				})
-			}
-			slices.SortFunc(cfg.Nodes, func(a, b ClusterNodeConfig) int {
-				return compareFold(a.Hostname, b.Hostname)
-			})
-			for _, d := range h.Disks {
-				cfg.Disks = append(cfg.Disks, ClusterDiskConfig{
-					ID:         d.ID,
-					NodeID:     d.NodeID,
-					Path:       d.Path,
-					Status:     d.Status,
-					RaidType:   d.RaidType,
-					RaidStatus: d.RaidStatus,
-					DiskMode:   d.DiskMode,
-					DiskType:   d.DiskType,
-				})
-			}
-			sort.Slice(cfg.Disks, func(i, j int) bool {
-				if cfg.Disks[i].NodeID != cfg.Disks[j].NodeID {
-					return cfg.Disks[i].NodeID < cfg.Disks[j].NodeID
-				}
-				return cfg.Disks[i].Path < cfg.Disks[j].Path
-			})
-		}
-		df, ok := dfMap[strings.ToLower(info.ClusterName)]
-		if !ok && info.ClusterID != "" {
-			df, ok = dfMap[strings.ToLower(info.ClusterID)]
-		}
-		if ok {
+		if df, ok := lookupClusterEntry(dfMap, info.ClusterName, info.ClusterID); ok {
 			cfg.Metric = &ClusterMetricConfig{
-				TotalCapacity:           DerefInt64(df.Metric.TotalCapacity),
-				UsedCapacity:            DerefInt64(df.Metric.UsedCapacity),
-				AvailableCapacity:       DerefInt64(df.Metric.AvailableCapacity),
-				SnapshotCapacity:        DerefInt64(df.Metric.SnapshotCapacity),
-				LiveMountCapacity:       DerefInt64(df.Metric.LiveMountCapacity),
-				MiscellaneousCapacity:   DerefInt64(df.Metric.MiscellaneousCapacity),
-				PendingSnapshotCapacity: DerefInt64(df.Metric.PendingSnapshotCapacity),
-				CDPCapacity:             DerefInt64(df.Metric.CDPCapacity),
-				IngestedSnapshotStorage: DerefInt64(df.Metric.IngestedSnapshotStorage),
-				PhysicalSnapshotStorage: DerefInt64(df.Metric.PhysicalSnapshotStorage),
-				IngestedArchivalStorage: DerefInt64(df.Metric.IngestedArchivalStorage),
-				PhysicalArchivalStorage: DerefInt64(df.Metric.PhysicalArchivalStorage),
-				AverageDailyGrowth:      DerefInt64(df.Metric.AverageDailyGrowth),
-				ImmutabilityOverhead:    DerefInt64(df.Metric.ImmutabilityOverhead),
+				TotalCapacity:           derefInt64(df.Metric.TotalCapacity),
+				UsedCapacity:            derefInt64(df.Metric.UsedCapacity),
+				AvailableCapacity:       derefInt64(df.Metric.AvailableCapacity),
+				SnapshotCapacity:        derefInt64(df.Metric.SnapshotCapacity),
+				LiveMountCapacity:       derefInt64(df.Metric.LiveMountCapacity),
+				MiscellaneousCapacity:   derefInt64(df.Metric.MiscellaneousCapacity),
+				PendingSnapshotCapacity: derefInt64(df.Metric.PendingSnapshotCapacity),
+				CDPCapacity:             derefInt64(df.Metric.CDPCapacity),
+				IngestedSnapshotStorage: derefInt64(df.Metric.IngestedSnapshotStorage),
+				PhysicalSnapshotStorage: derefInt64(df.Metric.PhysicalSnapshotStorage),
+				IngestedArchivalStorage: derefInt64(df.Metric.IngestedArchivalStorage),
+				PhysicalArchivalStorage: derefInt64(df.Metric.PhysicalArchivalStorage),
+				AverageDailyGrowth:      derefInt64(df.Metric.AverageDailyGrowth),
+				ImmutabilityOverhead:    derefInt64(df.Metric.ImmutabilityOverhead),
 				LastUpdateTime:          df.Metric.LastUpdateTime,
 			}
 		}
@@ -498,101 +493,125 @@ func ConvertSLASnapshotSchedule(sched SLASnapshotSchedule) *SLAScheduleConfig {
 	return cfg
 }
 
-func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]FilesetTemplateConfig, error) {
-	const queryTemplate = `query OpsctlFilesetTemplatesDetailed($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { name } effectiveSlaDomain { name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
-	var templates []FilesetTemplateConfig
+type detailedFilesetTemplateGQL struct {
+	Name          string                `json:"name"`
+	Includes      []string              `json:"includes"`
+	ShareType     string                `json:"shareType"`
+	OSType        string                `json:"osType"`
+	Cluster       struct{ Name string } `json:"cluster"`
+	ConfiguredSLA struct{ Name string } `json:"configuredSlaDomain"`
+	EffectiveSLA  struct{ Name string } `json:"effectiveSlaDomain"`
+	Descendants   struct {
+		Nodes []struct {
+			Name          string                `json:"name"`
+			PhysicalPath  []FilesetPath         `json:"physicalPath"`
+			ConfiguredSLA struct{ Name string } `json:"configuredSlaDomain"`
+			EffectiveSLA  struct{ Name string } `json:"effectiveSlaDomain"`
+			Cluster       struct{ Name string } `json:"cluster"`
+		} `json:"nodes"`
+	} `json:"descendantConnection"`
+}
 
-	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		query := fmt.Sprintf(queryTemplate, root)
-		var after *string
-		seenCursors := make(map[string]bool)
-		for pages := 0; ; pages++ {
-			if pages >= maxBoundedPages {
-				return nil, errors.New("RSC fileset template pagination exceeded page limit")
-			}
-			var response struct {
-				Data struct {
-					Filesets struct {
-						Nodes []struct {
-							Name          string                `json:"name"`
-							Includes      []string              `json:"includes"`
-							ShareType     string                `json:"shareType"`
-							OSType        string                `json:"osType"`
-							Cluster       struct{ Name string } `json:"cluster"`
-							ConfiguredSLA struct{ Name string } `json:"configuredSlaDomain"`
-							EffectiveSLA  struct{ Name string } `json:"effectiveSlaDomain"`
-							Descendants   struct {
-								Nodes []struct {
-									Name          string                `json:"name"`
-									PhysicalPath  []FilesetPath         `json:"physicalPath"`
-									ConfiguredSLA struct{ Name string } `json:"configuredSlaDomain"`
-									EffectiveSLA  struct{ Name string } `json:"effectiveSlaDomain"`
-									Cluster       struct{ Name string } `json:"cluster"`
-								} `json:"nodes"`
-							} `json:"descendantConnection"`
-						} `json:"nodes"`
-						PageInfo struct {
-							EndCursor   *string `json:"endCursor"`
-							HasNextPage bool    `json:"hasNextPage"`
-						} `json:"pageInfo"`
-					} `json:"filesetTemplates"`
-				} `json:"data"`
-			}
-			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
-				if IsNotFoundError(err) {
-					break
-				}
-				return nil, err
-			}
-			for _, node := range response.Data.Filesets.Nodes {
-				includes := append([]string{}, node.Includes...)
-				sort.Strings(includes)
-				t := FilesetTemplateConfig{
-					Name:          node.Name,
-					ShareType:     node.ShareType,
-					OSType:        node.OSType,
-					Cluster:       node.Cluster.Name,
-					Includes:      includes,
-					ConfiguredSLA: node.ConfiguredSLA.Name,
-					EffectiveSLA:  node.EffectiveSLA.Name,
-				}
-				for _, d := range node.Descendants.Nodes {
-					paths := make([]string, 0, len(d.PhysicalPath))
-					for _, p := range d.PhysicalPath {
-						if p.Name != "" {
-							paths = append(paths, p.Name)
-						}
-					}
-					sort.Strings(paths)
-					t.Instances = append(t.Instances, FilesetInstanceConfig{
-						Name:          d.Name,
-						Cluster:       d.Cluster.Name,
-						PhysicalPaths: paths,
-						ConfiguredSLA: d.ConfiguredSLA.Name,
-						EffectiveSLA:  d.EffectiveSLA.Name,
-					})
-				}
-				slices.SortFunc(t.Instances, func(a, b FilesetInstanceConfig) int {
-					return compareFold(a.Name, b.Name)
-				})
-				templates = append(templates, t)
-			}
-			pageInfo := response.Data.Filesets.PageInfo
-			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset template")
-			if err != nil {
-				return nil, err
-			}
-			if !more {
-				break
-			}
-			after = next
-		}
+func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) FilesetTemplateConfig {
+	includes := append([]string{}, node.Includes...)
+	sort.Strings(includes)
+	t := FilesetTemplateConfig{
+		Name:          node.Name,
+		ShareType:     node.ShareType,
+		OSType:        node.OSType,
+		Cluster:       node.Cluster.Name,
+		Includes:      includes,
+		ConfiguredSLA: node.ConfiguredSLA.Name,
+		EffectiveSLA:  node.EffectiveSLA.Name,
+		Instances:     make([]FilesetInstanceConfig, 0, len(node.Descendants.Nodes)),
 	}
+	for _, d := range node.Descendants.Nodes {
+		paths := make([]string, 0, len(d.PhysicalPath))
+		for _, p := range d.PhysicalPath {
+			if p.Name != "" {
+				paths = append(paths, p.Name)
+			}
+		}
+		sort.Strings(paths)
+		t.Instances = append(t.Instances, FilesetInstanceConfig{
+			Name:          d.Name,
+			Cluster:       d.Cluster.Name,
+			PhysicalPaths: paths,
+			ConfiguredSLA: d.ConfiguredSLA.Name,
+			EffectiveSLA:  d.EffectiveSLA.Name,
+		})
+	}
+	slices.SortFunc(t.Instances, func(a, b FilesetInstanceConfig) int {
+		return compareFold(a.Name, b.Name)
+	})
+	return t
+}
 
+func fetchFilesetTemplatesForRoot(ctx context.Context, client *http.Client, endpoint, root string) ([]FilesetTemplateConfig, error) {
+	const queryTemplate = `query OpsctlFilesetTemplatesDetailed($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { name includes shareType osType cluster { name } configuredSlaDomain { name } effectiveSlaDomain { name } descendantConnection(first: 100) { nodes { name physicalPath { name } configuredSlaDomain { name } effectiveSlaDomain { name } cluster { name } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	query := fmt.Sprintf(queryTemplate, root)
+	var templates []FilesetTemplateConfig
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC fileset template pagination exceeded page limit")
+		}
+		var response struct {
+			Data struct {
+				Filesets struct {
+					Nodes    []detailedFilesetTemplateGQL `json:"nodes"`
+					PageInfo struct {
+						EndCursor   *string `json:"endCursor"`
+						HasNextPage bool    `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"filesetTemplates"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			if IsNotFoundError(err) {
+				return templates, nil
+			}
+			return nil, err
+		}
+		for _, node := range response.Data.Filesets.Nodes {
+			templates = append(templates, convertDetailedFilesetTemplate(node))
+		}
+		pageInfo := response.Data.Filesets.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, pageInfo.EndCursor, "fileset template")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return templates, nil
+		}
+		after = next
+	}
+}
+
+func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]FilesetTemplateConfig, error) {
+	var templates []FilesetTemplateConfig
+	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
+		rows, err := fetchFilesetTemplatesForRoot(ctx, client, endpoint, root)
+		if err != nil {
+			return nil, err
+		}
+		templates = append(templates, rows...)
+	}
 	slices.SortFunc(templates, func(a, b FilesetTemplateConfig) int {
 		return compareFold(a.Name, b.Name)
 	})
 	return templates, nil
+}
+
+func compareNASShareConfig(a, b NASShareConfig) int {
+	if cmp := compareFold(a.HostAddress, b.HostAddress); cmp != 0 {
+		return cmp
+	}
+	if cmp := compareFold(a.ExportPoint, b.ExportPoint); cmp != 0 {
+		return cmp
+	}
+	return compareFold(a.Name, b.Name)
 }
 
 func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint string) ([]NASShareConfig, error) {
@@ -658,15 +677,7 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 		after = next
 	}
 
-	slices.SortFunc(shares, func(a, b NASShareConfig) int {
-		if cmp := compareFold(a.HostAddress, b.HostAddress); cmp != 0 {
-			return cmp
-		}
-		if cmp := compareFold(a.ExportPoint, b.ExportPoint); cmp != 0 {
-			return cmp
-		}
-		return compareFold(a.Name, b.Name)
-	})
+	slices.SortFunc(shares, compareNASShareConfig)
 	return shares, nil
 }
 
@@ -696,7 +707,7 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 			} `json:"nasNamespaces"`
 		} `json:"data"`
 	}
-	if err := ExecuteSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
+	if err := executeSLAGraphQL(ctx, client, endpoint, query, &response); err != nil {
 		if IsNotFoundError(err) {
 			return nil, nil, nil
 		}

@@ -91,6 +91,90 @@ func (client *Client) FilesetInventory(ctx context.Context, limits InventoryLimi
 	return FetchFilesetInventory(ctx, client.httpClient, client.endpoint, limits)
 }
 
+type filesetInventoryCollector struct {
+	limits        InventoryLimits
+	objects       []FilesetInventoryObject
+	seenObjects   map[string]bool
+	seenTemplates map[string]bool
+	pages         int
+}
+
+func (c *filesetInventoryCollector) collectTemplate(root string, template *inventoryTemplate) error {
+	if template == nil || !ValidObjectID(template.ID) || c.seenTemplates[template.ID] ||
+		!inventoryComplete(template.Descendants, maxPageSize) || *template.Descendants.PageInfo.HasNextPage {
+		return ErrIncompleteInventory
+	}
+	c.seenTemplates[template.ID] = true
+	for _, object := range *template.Descendants.Nodes {
+		if object == nil || !ValidObjectID(object.ID) || c.seenObjects[object.ID] ||
+			object.Cluster == nil || !ValidObjectID(object.Cluster.ID) || len(c.objects) >= c.limits.MaxObjects {
+			return ErrIncompleteInventory
+		}
+		c.seenObjects[object.ID] = true
+		var policy *string
+		if object.EffectiveSLA != nil && object.EffectiveSLA.ID != nil {
+			if !ValidObjectID(*object.EffectiveSLA.ID) {
+				return ErrIncompleteInventory
+			}
+			value := *object.EffectiveSLA.ID
+			policy = &value
+		}
+		c.objects = append(c.objects, FilesetInventoryObject{ID: object.ID, ClusterID: object.Cluster.ID, Root: root, EffectiveSLAID: policy})
+	}
+	return nil
+}
+
+func (c *filesetInventoryCollector) fetchRootPage(ctx context.Context, httpClient *http.Client, endpoint, query, root string, after *string) (*inventoryConnection[inventoryTemplate], error) {
+	if c.pages >= c.limits.MaxPages {
+		return nil, ErrIncompleteInventory
+	}
+	c.pages++
+	var response struct {
+		Data *struct {
+			Filesets *inventoryConnection[inventoryTemplate] `json:"filesetTemplates"`
+		} `json:"data"`
+	}
+	_, _, err := request(ctx, httpClient, endpoint, query, map[string]any{"after": after}, &response, 1)
+	if err != nil {
+		if errors.Is(err, errResponseTooLarge) {
+			return nil, ErrIncompleteInventory
+		}
+		return nil, err
+	}
+	if response.Data == nil || !inventoryComplete(response.Data.Filesets, maxPageSize) {
+		return nil, ErrIncompleteInventory
+	}
+	for _, template := range *response.Data.Filesets.Nodes {
+		if err := c.collectTemplate(root, template); err != nil {
+			return nil, err
+		}
+	}
+	return response.Data.Filesets, nil
+}
+
+func (c *filesetInventoryCollector) fetchRoot(ctx context.Context, httpClient *http.Client, endpoint, root string) error {
+	const queryTemplate = `query RscFilesetInventory($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id descendantConnection(first: 100) { nodes { id cluster { id } effectiveSlaDomain { id } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
+	query := fmt.Sprintf(queryTemplate, root)
+	var after *string
+	seenCursors := make(map[string]bool)
+	for {
+		connection, err := c.fetchRootPage(ctx, httpClient, endpoint, query, root, after)
+		if err != nil {
+			return err
+		}
+		if !*connection.PageInfo.HasNextPage {
+			return nil
+		}
+		value := connection.PageInfo.EndCursor
+		if value == nil || strings.TrimSpace(*value) == "" || !utf8.ValidString(*value) || len(*value) > maxCursorBytes || seenCursors[*value] {
+			return ErrIncompleteInventory
+		}
+		seenCursors[*value] = true
+		cursor := *value
+		after = &cursor
+	}
+}
+
 func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoint string, limits InventoryLimits) ([]FilesetInventoryObject, error) {
 	if ctx == nil || httpClient == nil || limits.MaxPages < 3 || limits.MaxPages > 30 || limits.MaxObjects < 1 || limits.MaxObjects > maxBoundedResults {
 		return nil, ErrIncompleteInventory
@@ -98,69 +182,16 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 	if _, exists := ctx.Deadline(); !exists {
 		return nil, ErrIncompleteInventory
 	}
-	const queryTemplate = `query RscFilesetInventory($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id descendantConnection(first: 100) { nodes { id cluster { id } effectiveSlaDomain { id } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
-	objects := make([]FilesetInventoryObject, 0)
-	seenObjects, seenTemplates := make(map[string]bool), make(map[string]bool)
-	pages := 0
+	collector := filesetInventoryCollector{
+		limits:        limits,
+		objects:       make([]FilesetInventoryObject, 0),
+		seenObjects:   make(map[string]bool),
+		seenTemplates: make(map[string]bool),
+	}
 	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS} {
-		query := fmt.Sprintf(queryTemplate, root)
-		var after *string
-		seenCursors := make(map[string]bool)
-		for {
-			if pages >= limits.MaxPages {
-				return nil, ErrIncompleteInventory
-			}
-			pages++
-			var response struct {
-				Data *struct {
-					Filesets *inventoryConnection[inventoryTemplate] `json:"filesetTemplates"`
-				} `json:"data"`
-			}
-			_, _, err := request(ctx, httpClient, endpoint, query, map[string]any{"after": after}, &response, 1)
-			if err != nil {
-				if errors.Is(err, errResponseTooLarge) {
-					return nil, ErrIncompleteInventory
-				}
-				return nil, err
-			}
-			if response.Data == nil || !inventoryComplete(response.Data.Filesets, maxPageSize) {
-				return nil, ErrIncompleteInventory
-			}
-			connection := response.Data.Filesets
-			for _, template := range *connection.Nodes {
-				if template == nil || !ValidObjectID(template.ID) || seenTemplates[template.ID] ||
-					!inventoryComplete(template.Descendants, maxPageSize) || *template.Descendants.PageInfo.HasNextPage {
-					return nil, ErrIncompleteInventory
-				}
-				seenTemplates[template.ID] = true
-				for _, object := range *template.Descendants.Nodes {
-					if object == nil || !ValidObjectID(object.ID) || seenObjects[object.ID] ||
-						object.Cluster == nil || !ValidObjectID(object.Cluster.ID) || len(objects) >= limits.MaxObjects {
-						return nil, ErrIncompleteInventory
-					}
-					seenObjects[object.ID] = true
-					var policy *string
-					if object.EffectiveSLA != nil && object.EffectiveSLA.ID != nil {
-						if !ValidObjectID(*object.EffectiveSLA.ID) {
-							return nil, ErrIncompleteInventory
-						}
-						value := *object.EffectiveSLA.ID
-						policy = &value
-					}
-					objects = append(objects, FilesetInventoryObject{ID: object.ID, ClusterID: object.Cluster.ID, Root: root, EffectiveSLAID: policy})
-				}
-			}
-			if !*connection.PageInfo.HasNextPage {
-				break
-			}
-			value := connection.PageInfo.EndCursor
-			if value == nil || strings.TrimSpace(*value) == "" || !utf8.ValidString(*value) || len(*value) > maxCursorBytes || seenCursors[*value] {
-				return nil, ErrIncompleteInventory
-			}
-			seenCursors[*value] = true
-			cursor := *value
-			after = &cursor
+		if err := collector.fetchRoot(ctx, httpClient, endpoint, root); err != nil {
+			return nil, err
 		}
 	}
-	return objects, nil
+	return collector.objects, nil
 }

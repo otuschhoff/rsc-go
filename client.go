@@ -308,6 +308,44 @@ func (transport *observedTransport) RoundTrip(req *http.Request) (*http.Response
 	return response, err
 }
 
+func requestAttempt(ctx context.Context, httpClient *http.Client, endpoint, query string, variables, result any, userAgent string) ([]byte, http.Header, bool, error) {
+	next := httpClient.Transport
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	observed := &observedTransport{next: next, userAgent: userAgent}
+	bound := *httpClient
+	bound.Transport = observed
+	// Requests are scoped to the chosen endpoint; redirect handling must
+	// never move an authorized RSC request to another path or audience.
+	bound.CheckRedirect = noRedirect
+	sdk, err := graphql.NewClientWithHTTPClient(endpoint, &bound)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("initialize RSC GraphQL client: %w", err)
+	}
+	body, reqErr := sdk.RequestWithoutRetry(ctx, query, variables)
+	if reqErr == nil && len(body) > maxResponseBytes {
+		return body, observed.header, false, errResponseTooLarge
+	}
+	if reqErr == nil {
+		if result != nil {
+			if unmarshalErr := json.Unmarshal(body, result); unmarshalErr != nil {
+				return nil, observed.header, false, fmt.Errorf("parse RSC GraphQL response: %w", unmarshalErr)
+			}
+		}
+		return body, observed.header, false, nil
+	}
+	if ctx.Err() != nil {
+		return nil, observed.header, false, ctx.Err()
+	}
+	if observed.err != nil {
+		reqErr = observed.err
+	}
+	lastErr := &RequestError{StatusCode: observed.status, Err: reqErr}
+	retryable := observed.err != nil || isRetryableStatus(observed.status)
+	return nil, observed.header, retryable, lastErr
+}
+
 func request(ctx context.Context, httpClient *http.Client, endpoint, query string, variables, result any, attempts int) ([]byte, http.Header, error) {
 	if ctx == nil || httpClient == nil {
 		return nil, nil, errors.New("RSC request requires context and HTTP client")
@@ -324,42 +362,11 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 	options, _ := ctx.Value(requestOptionsKey{}).(RequestOptions)
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		next := httpClient.Transport
-		if next == nil {
-			next = http.DefaultTransport
+		body, header, retryable, err := requestAttempt(ctx, httpClient, endpoint, query, variables, result, options.UserAgent)
+		if err == nil || !retryable {
+			return body, header, err
 		}
-		observed := &observedTransport{next: next, userAgent: options.UserAgent}
-		bound := *httpClient
-		bound.Transport = observed
-		// Requests are scoped to the chosen endpoint; redirect handling must
-		// never move an authorized RSC request to another path or audience.
-		bound.CheckRedirect = noRedirect
-		sdk, err := graphql.NewClientWithHTTPClient(endpoint, &bound)
-		if err != nil {
-			return nil, nil, fmt.Errorf("initialize RSC GraphQL client: %w", err)
-		}
-		body, reqErr := sdk.RequestWithoutRetry(ctx, query, variables)
-		if reqErr == nil && len(body) > maxResponseBytes {
-			return body, observed.header, errResponseTooLarge
-		}
-		if reqErr == nil {
-			if result != nil {
-				if unmarshalErr := json.Unmarshal(body, result); unmarshalErr != nil {
-					return nil, observed.header, fmt.Errorf("parse RSC GraphQL response: %w", unmarshalErr)
-				}
-			}
-			return body, observed.header, nil
-		}
-		if ctx.Err() != nil {
-			return nil, observed.header, ctx.Err()
-		}
-		if observed.err != nil {
-			reqErr = observed.err
-		}
-		lastErr = &RequestError{StatusCode: observed.status, Err: reqErr}
-		if observed.err == nil && !SLARetryableStatus(observed.status) {
-			return nil, observed.header, lastErr
-		}
+		lastErr = err
 		if attempt < attempts {
 			logEvent(ctx, slog.LevelWarn, "rsc transient request failure", slog.Int("attempt", attempt), slog.Int("attempts", attempts), slog.Any("error", lastErr))
 			timer := time.NewTimer(retryBaseDelay * time.Duration(attempt))
@@ -367,7 +374,7 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 			case <-timer.C:
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, observed.header, ctx.Err()
+				return nil, header, ctx.Err()
 			}
 		}
 	}

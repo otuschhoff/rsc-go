@@ -45,15 +45,16 @@ func (client *Client) BackupJobs(ctx context.Context, options BackupJobsOptions)
 	return FetchBackupJobs(ctx, client.httpClient, client.endpoint, options)
 }
 
-func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, options BackupJobsOptions) (BackupJobPage, error) {
-	if options.First == 0 {
-		options.First = defaultPageSize
+func buildBackupJobsFilters(options BackupJobsOptions) (int, map[string]any, error) {
+	first := options.First
+	if first == 0 {
+		first = defaultPageSize
 	}
-	if options.First < 1 || options.First > maxPageSize {
-		return BackupJobPage{}, errors.New("RSC backup jobs page size must be between 1 and 100")
+	if first < 1 || first > maxPageSize {
+		return 0, nil, errors.New("RSC backup jobs page size must be between 1 and 100")
 	}
 	if options.After != nil && strings.TrimSpace(*options.After) == "" {
-		return BackupJobPage{}, errors.New("RSC backup jobs cursor must not be empty")
+		return 0, nil, errors.New("RSC backup jobs cursor must not be empty")
 	}
 	filters := map[string]any{"lastActivityType": []string{"BACKUP"}}
 	if options.WorkloadID != "" {
@@ -67,6 +68,14 @@ func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, 
 	}
 	if len(options.Statuses) > 0 {
 		filters["lastActivityStatus"] = options.Statuses
+	}
+	return first, filters, nil
+}
+
+func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, options BackupJobsOptions) (BackupJobPage, error) {
+	first, filters, err := buildBackupJobsFilters(options)
+	if err != nil {
+		return BackupJobPage{}, err
 	}
 	const query = `query RSCBackupJobs($first: Int!, $after: String, $filters: ActivitySeriesFilter) {
 		activitySeriesConnection(first: $first, after: $after, filters: $filters) {
@@ -87,7 +96,7 @@ func FetchBackupJobs(ctx context.Context, client *http.Client, endpoint string, 
 		} `json:"data"`
 	}
 	if _, _, err := request(ctx, client, endpoint, query, map[string]any{
-		"first": options.First, "after": options.After, "filters": filters,
+		"first": first, "after": options.After, "filters": filters,
 	}, &response, 1); err != nil {
 		return BackupJobPage{}, err
 	}
@@ -131,6 +140,33 @@ func (client *Client) StartBackup(ctx context.Context, input StartBackupInput) (
 	return StartBackup(ctx, client.httpClient, client.endpoint, input)
 }
 
+func validateStartBackupResult(pending map[string]bool, result StartBackupResult) error {
+	if result.Taskchains == nil || result.Errors == nil {
+		return errors.New("RSC backup initiation response is incomplete; outcome may be partial")
+	}
+	for _, task := range result.Taskchains {
+		key := strings.ToLower(task.WorkloadID)
+		if !pending[key] || strings.TrimSpace(task.TaskchainID) == "" {
+			return errors.New("RSC backup initiation returned an invalid taskchain result; outcome may be partial")
+		}
+		delete(pending, key)
+	}
+	for _, failure := range result.Errors {
+		key := strings.ToLower(failure.WorkloadID)
+		if !pending[key] || strings.TrimSpace(failure.Error) == "" {
+			return errors.New("RSC backup initiation returned an invalid workload error; outcome may be partial")
+		}
+		delete(pending, key)
+	}
+	if len(pending) > 0 {
+		return fmt.Errorf("RSC backup initiation omitted %d workload result(s); outcome may be partial", len(pending))
+	}
+	if len(result.Errors) > 0 {
+		return fmt.Errorf("RSC backup initiation failed for %d workload(s): %s", len(result.Errors), result.Errors[0].Error)
+	}
+	return nil
+}
+
 func StartBackup(ctx context.Context, client *http.Client, endpoint string, input StartBackupInput) (StartBackupResult, error) {
 	if len(input.WorkloadIDs) == 0 {
 		return StartBackupResult{}, errors.New("RSC backup initiation requires at least one workload ID")
@@ -160,30 +196,7 @@ func StartBackup(ctx context.Context, client *http.Client, endpoint string, inpu
 		return StartBackupResult{}, errors.New("RSC backup initiation response is missing its result; outcome is unknown")
 	}
 	result := *response.Data.Result
-	if result.Taskchains == nil || result.Errors == nil {
-		return result, errors.New("RSC backup initiation response is incomplete; outcome may be partial")
-	}
-	for _, task := range result.Taskchains {
-		key := strings.ToLower(task.WorkloadID)
-		if !pending[key] || strings.TrimSpace(task.TaskchainID) == "" {
-			return result, errors.New("RSC backup initiation returned an invalid taskchain result; outcome may be partial")
-		}
-		delete(pending, key)
-	}
-	for _, failure := range result.Errors {
-		key := strings.ToLower(failure.WorkloadID)
-		if !pending[key] || strings.TrimSpace(failure.Error) == "" {
-			return result, errors.New("RSC backup initiation returned an invalid workload error; outcome may be partial")
-		}
-		delete(pending, key)
-	}
-	if len(pending) > 0 {
-		return result, fmt.Errorf("RSC backup initiation omitted %d workload result(s); outcome may be partial", len(pending))
-	}
-	if len(result.Errors) > 0 {
-		return result, fmt.Errorf("RSC backup initiation failed for %d workload(s): %s", len(result.Errors), result.Errors[0].Error)
-	}
-	return result, nil
+	return result, validateStartBackupResult(pending, result)
 }
 
 type CancelBackupInput struct {

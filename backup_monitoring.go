@@ -444,46 +444,67 @@ func ReadActiveBackupActivityObservations(ctx context.Context, client *http.Clie
 	}, err
 }
 
-func readBackupActivityObservations(ctx context.Context, client *http.Client, endpoint string, options BackupActivityReadOptions, active bool) (BackupActivityRead, error) {
-	read := BackupActivityRead{Window: options.Window}
-	fail := func(code BackupMonitoringErrorCode, cause error) (BackupActivityRead, error) {
-		read.Observations = nil
-		read.Complete = false
-		if !read.CollectionStartedAt.IsZero() {
-			read.CollectionFinishedAt = time.Now().UTC()
-		}
-		return read, backupMonitoringFailure(code, cause)
-	}
-	workloads, workloadSet, validWorkloads := monitoringScopeIDs(options.Scope.WorkloadIDs)
-	clusters, clusterSet, validClusters := monitoringScopeIDs(options.Scope.ClusterIDs)
-	read.Scope = BackupActivityScope{WorkloadIDs: workloads, ClusterIDs: clusters}
-	limits, window := options.Limits, options.Window
-	_, startOffset := window.Start.Zone()
-	_, endOffset := window.End.Zone()
-	invalidWindow := window.Start.IsZero() || window.End.IsZero() || !window.Start.Before(window.End) || startOffset != 0 || endOffset != 0 ||
-		(window.Field != BackupActivityUpdatedTime && window.Field != BackupActivityStartTime)
-	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(workloads)+len(clusters) == 0 ||
-		(!active && invalidWindow) || (active && len(options.Statuses) == 0) || !monitoringLimitsValid(limits) {
-		return fail(ErrBackupMonitoringOptions, errors.New("invalid scope, window, or read limits"))
-	}
-	statuses := make(map[string]bool)
-	for _, status := range options.Statuses {
+type activityReadPlan struct {
+	scope       BackupActivityScope
+	workloadSet map[string]bool
+	clusterSet  map[string]bool
+	statuses    map[string]bool
+	filters     map[string]any
+	window      BackupActivityWindow
+	limits      BackupActivityReadLimits
+	active      bool
+}
+
+func validateActivityStatuses(raw []string, active bool) (map[string]bool, error) {
+	statuses := make(map[string]bool, len(raw))
+	for _, status := range raw {
 		if active && status != BackupStatusFilterRunning && status != BackupStatusFilterQueued && status != BackupStatusFilterCanceling {
-			return fail(ErrBackupMonitoringOptions, errors.New("active read requires RUNNING, QUEUED, or CANCELING status"))
+			return nil, errors.New("active read requires RUNNING, QUEUED, or CANCELING status")
 		}
 		switch status {
 		case BackupStatusFilterRunning, BackupStatusFilterQueued, "SUCCESS", "FAILURE", "CANCELED", BackupStatusFilterCanceling, "INFO", "WARNING", "TASK_SUCCESS", "TASK_FAILURE", "PARTIAL_SUCCESS", "UNKNOWN_EVENT_STATUS":
 		default:
-			return fail(ErrBackupMonitoringOptions, errors.New("unsupported event status filter"))
+			return nil, errors.New("unsupported event status filter")
 		}
 		if statuses[status] {
-			return fail(ErrBackupMonitoringOptions, errors.New("duplicate event status filter"))
+			return nil, errors.New("duplicate event status filter")
 		}
 		statuses[status] = true
 	}
-	if err := ValidateEndpoint(endpoint); err != nil {
-		return fail(ErrBackupMonitoringOptions, err)
+	return statuses, nil
+}
+
+func activityWindowValid(window BackupActivityWindow) bool {
+	_, startOffset := window.Start.Zone()
+	_, endOffset := window.End.Zone()
+	return !window.Start.IsZero() && !window.End.IsZero() && window.Start.Before(window.End) &&
+		startOffset == 0 && endOffset == 0 &&
+		(window.Field == BackupActivityUpdatedTime || window.Field == BackupActivityStartTime)
+}
+
+func prepareActivityReadPlan(ctx context.Context, client *http.Client, endpoint string, options BackupActivityReadOptions, active bool) (activityReadPlan, error) {
+	workloads, workloadSet, validWorkloads := monitoringScopeIDs(options.Scope.WorkloadIDs)
+	clusters, clusterSet, validClusters := monitoringScopeIDs(options.Scope.ClusterIDs)
+	plan := activityReadPlan{
+		scope:       BackupActivityScope{WorkloadIDs: workloads, ClusterIDs: clusters},
+		workloadSet: workloadSet,
+		clusterSet:  clusterSet,
+		window:      options.Window,
+		limits:      options.Limits,
+		active:      active,
 	}
+	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(workloads)+len(clusters) == 0 ||
+		(!active && !activityWindowValid(options.Window)) || (active && len(options.Statuses) == 0) || !monitoringLimitsValid(options.Limits) {
+		return plan, errors.New("invalid scope, window, or read limits")
+	}
+	statuses, err := validateActivityStatuses(options.Statuses, active)
+	if err != nil {
+		return plan, err
+	}
+	if err := ValidateEndpoint(endpoint); err != nil {
+		return plan, err
+	}
+	plan.statuses = statuses
 	filters := map[string]any{"lastActivityType": []string{"BACKUP"}}
 	if len(workloads) > 0 {
 		filters["objectFid"] = workloads
@@ -494,13 +515,112 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	if len(statuses) > 0 {
 		filters["lastActivityStatus"] = append([]string(nil), options.Statuses...)
 	}
-	prefix := "lastUpdatedTime"
-	if window.Field == BackupActivityStartTime {
-		prefix = "startTime"
-	}
 	if !active {
-		filters[prefix+"Gt"] = window.Start.UTC().Format(time.RFC3339Nano)
-		filters[prefix+"Lt"] = window.End.UTC().Format(time.RFC3339Nano)
+		prefix := "lastUpdatedTime"
+		if options.Window.Field == BackupActivityStartTime {
+			prefix = "startTime"
+		}
+		filters[prefix+"Gt"] = options.Window.Start.UTC().Format(time.RFC3339Nano)
+		filters[prefix+"Lt"] = options.Window.End.UTC().Format(time.RFC3339Nano)
+	}
+	plan.filters = filters
+	return plan, nil
+}
+
+func activityFieldsPresent(source *backupActivityObservationWire) bool {
+	return source.StartTime.present && source.LastUpdated.present &&
+		source.LastEventAddedAt.present && source.LastVerifiedAt.present &&
+		source.DataTransferred.present && source.LogicalSize.present &&
+		source.AttemptNumber.present && source.IsPolaris.present
+}
+
+func (p *activityReadPlan) validateObservation(source *backupActivityObservationWire, seenSeries map[string]bool) bool {
+	if source == nil {
+		return false
+	}
+	source.SeriesID = strings.ToLower(source.SeriesID)
+	source.WorkloadID = strings.ToLower(source.WorkloadID)
+	source.ClusterID = strings.ToLower(source.ClusterID)
+	if !monitoringUUID(source.SeriesID) || !monitoringUUID(source.WorkloadID) || !monitoringUUID(source.ClusterID) || seenSeries[source.SeriesID] {
+		return false
+	}
+	if (len(p.workloadSet) > 0 && !p.workloadSet[source.WorkloadID]) || (len(p.clusterSet) > 0 && !p.clusterSet[source.ClusterID]) {
+		return false
+	}
+	if source.LastActivityType != BackupActivityTypeBackup || source.LastActivityStatus == "" ||
+		(len(p.statuses) > 0 && !p.statuses[monitoringEventStatus(source.LastActivityStatus)]) {
+		return false
+	}
+	if !activityFieldsPresent(source) ||
+		!monitoringNormalizeTimestamps(&source.StartTime, &source.LastUpdated, &source.LastEventAddedAt, &source.LastVerifiedAt) {
+		return false
+	}
+	if p.active {
+		return true
+	}
+	sourceTime := source.LastUpdated
+	if p.window.Field == BackupActivityStartTime {
+		sourceTime = source.StartTime
+	}
+	return sourceTime.known && sourceTime.value.After(p.window.Start) && sourceTime.value.Before(p.window.End)
+}
+
+func (p *activityReadPlan) appendActivityPage(read *BackupActivityRead, nodes []*backupActivityObservationWire, seenSeries map[string]bool) BackupMonitoringErrorCode {
+	collectedAt := time.Now().UTC()
+	for _, source := range nodes {
+		if !p.validateObservation(source, seenSeries) {
+			return ErrBackupMonitoringIncomplete
+		}
+		if read.Results >= p.limits.MaxResults {
+			return ErrBackupMonitoringLimit
+		}
+		seenSeries[source.SeriesID] = true
+		read.Results++
+		read.Observations = append(read.Observations, BackupActivityObservation{source: *source, collectedAt: collectedAt})
+	}
+	return ""
+}
+
+func fetchMonitoringPage(
+	ctx context.Context,
+	client *http.Client,
+	endpoint, query string,
+	variables map[string]any,
+	pages *int,
+	responseBytes *int,
+	maxPages int,
+) ([]byte, BackupMonitoringErrorCode, error) {
+	if *pages >= maxPages {
+		return nil, ErrBackupMonitoringLimit, nil
+	}
+	body, _, reqErr := request(ctx, client, endpoint, query, variables, nil, 1)
+	if reqErr != nil {
+		if errors.Is(reqErr, errResponseTooLarge) {
+			*pages++
+			*responseBytes += len(body)
+			return nil, ErrBackupMonitoringLimit, reqErr
+		}
+		return nil, ErrBackupMonitoringRequest, reqErr
+	}
+	*pages++
+	*responseBytes += len(body)
+	return body, "", nil
+}
+
+func readBackupActivityObservations(ctx context.Context, client *http.Client, endpoint string, options BackupActivityReadOptions, active bool) (BackupActivityRead, error) {
+	read := BackupActivityRead{Window: options.Window}
+	fail := func(code BackupMonitoringErrorCode, cause error) (BackupActivityRead, error) {
+		read.Observations = nil
+		read.Complete = false
+		if !read.CollectionStartedAt.IsZero() {
+			read.CollectionFinishedAt = time.Now().UTC()
+		}
+		return read, backupMonitoringFailure(code, cause)
+	}
+	plan, err := prepareActivityReadPlan(ctx, client, endpoint, options, active)
+	read.Scope = plan.scope
+	if err != nil {
+		return fail(ErrBackupMonitoringOptions, err)
 	}
 	const query = `query RSCBackupActivityObservations($first: Int!, $after: String, $filters: ActivitySeriesFilter) {
 		activitySeriesConnection(first: $first, after: $after, filters: $filters) {
@@ -509,76 +629,29 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 			pageInfo { endCursor hasNextPage }
 		}
 	}`
-	ctx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
+	ctx, cancel := context.WithTimeout(ctx, plan.limits.MaxDuration)
 	defer cancel()
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupActivityObservation, 0)
 	var after *string
 	seenCursors, seenSeries := make(map[string]bool), make(map[string]bool)
 	for {
-		if read.Pages >= limits.MaxPages {
-			return fail(ErrBackupMonitoringLimit, nil)
+		body, failCode, reqErr := fetchMonitoringPage(ctx, client, endpoint, query,
+			map[string]any{"first": plan.limits.PageSize, "after": after, "filters": plan.filters},
+			&read.Pages, &read.ResponseBytes, plan.limits.MaxPages)
+		if failCode != "" {
+			return fail(failCode, reqErr)
 		}
-		body, _, err := request(ctx, client, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filters": filters}, nil, 1)
-		if err != nil {
-			if errors.Is(err, errResponseTooLarge) {
-				read.Pages++
-				read.ResponseBytes += len(body)
-				return fail(ErrBackupMonitoringLimit, err)
-			}
-			return fail(ErrBackupMonitoringRequest, err)
-		}
-		read.Pages++
-		read.ResponseBytes += len(body)
-		if !utf8.Valid(body) {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		var response struct {
-			Data *struct {
-				Connection *inventoryConnection[backupActivityObservationWire] `json:"activitySeriesConnection"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return fail(ErrBackupMonitoringIncomplete, err)
-		}
-		if response.Data == nil || !inventoryComplete(response.Data.Connection, limits.PageSize) {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		connection := response.Data.Connection
-		collectedAt := time.Now().UTC()
-		for _, source := range *connection.Nodes {
-			if source == nil {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			source.SeriesID, source.WorkloadID, source.ClusterID = strings.ToLower(source.SeriesID), strings.ToLower(source.WorkloadID), strings.ToLower(source.ClusterID)
-			if !monitoringUUID(source.SeriesID) || !monitoringUUID(source.WorkloadID) || !monitoringUUID(source.ClusterID) || seenSeries[source.SeriesID] ||
-				(len(workloadSet) > 0 && !workloadSet[source.WorkloadID]) || (len(clusterSet) > 0 && !clusterSet[source.ClusterID]) ||
-				source.LastActivityType != BackupActivityTypeBackup || source.LastActivityStatus == "" ||
-				!source.StartTime.present || !source.LastUpdated.present || !source.LastEventAddedAt.present || !source.LastVerifiedAt.present ||
-				!source.DataTransferred.present || !source.LogicalSize.present || !source.AttemptNumber.present || !source.IsPolaris.present ||
-				(len(statuses) > 0 && !statuses[monitoringEventStatus(source.LastActivityStatus)]) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			if !monitoringNormalizeTimestamps(&source.StartTime, &source.LastUpdated, &source.LastEventAddedAt, &source.LastVerifiedAt) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			sourceTime := source.LastUpdated
-			if window.Field == BackupActivityStartTime {
-				sourceTime = source.StartTime
-			}
-			if !active && (!sourceTime.known || !sourceTime.value.After(window.Start) || !sourceTime.value.Before(window.End)) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			if read.Results >= limits.MaxResults {
-				return fail(ErrBackupMonitoringLimit, nil)
-			}
-			seenSeries[source.SeriesID] = true
-			read.Results++
-			read.Observations = append(read.Observations, BackupActivityObservation{source: *source, collectedAt: collectedAt})
-		}
-		continuation, nextAfter, hasMore, ok := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
-		read.Continuation = continuation
+		connection, ok := decodeActivityObservationPage(body, plan.limits.PageSize)
 		if !ok {
+			return fail(ErrBackupMonitoringIncomplete, nil)
+		}
+		if code := plan.appendActivityPage(&read, *connection.Nodes, seenSeries); code != "" {
+			return fail(code, nil)
+		}
+		continuation, nextAfter, hasMore, validCursor := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
+		read.Continuation = continuation
+		if !validCursor {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
 		if !hasMore {
@@ -592,6 +665,24 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	read.Complete = true
 	read.CollectionFinishedAt = time.Now().UTC()
 	return read, nil
+}
+
+func decodeActivityObservationPage(body []byte, pageSize int) (*inventoryConnection[backupActivityObservationWire], bool) {
+	if !utf8.Valid(body) {
+		return nil, false
+	}
+	var response struct {
+		Data *struct {
+			Connection *inventoryConnection[backupActivityObservationWire] `json:"activitySeriesConnection"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, false
+	}
+	if response.Data == nil || !inventoryComplete(response.Data.Connection, pageSize) {
+		return nil, false
+	}
+	return response.Data.Connection, true
 }
 
 type backupTaskchainObservationWire struct {
@@ -688,6 +779,33 @@ func (client *Client) ReadKnownBackupTaskchains(ctx context.Context, options Bac
 	return ReadKnownBackupTaskchains(ctx, client.httpClient, client.endpoint, options)
 }
 
+func decodeTaskchainObservation(body []byte, expectedID string) (BackupTaskchainObservation, bool) {
+	if !utf8.Valid(body) {
+		return BackupTaskchainObservation{}, false
+	}
+	var response struct {
+		Data *struct {
+			Taskchain *backupTaskchainObservationWire `json:"taskchain"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return BackupTaskchainObservation{}, false
+	}
+	if response.Data == nil || response.Data.Taskchain == nil {
+		return BackupTaskchainObservation{}, false
+	}
+	source := *response.Data.Taskchain
+	source.ID = strings.ToLower(source.ID)
+	if source.ID != expectedID || !monitoringUUID(source.ID) || source.State == "" || !source.ParentID.present || !source.JobType.present ||
+		!source.StartTime.present || !source.EndTime.present || !source.ProgressedAt.present || !source.TaskAttempts.present {
+		return BackupTaskchainObservation{}, false
+	}
+	if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime, &source.ProgressedAt) {
+		return BackupTaskchainObservation{}, false
+	}
+	return BackupTaskchainObservation{source: source, collectedAt: time.Now().UTC()}, true
+}
+
 func ReadKnownBackupTaskchains(ctx context.Context, client *http.Client, endpoint string, options BackupTaskchainReadOptions) (BackupTaskchainRead, error) {
 	read := BackupTaskchainRead{}
 	fail := func(code BackupMonitoringErrorCode, cause error) (BackupTaskchainRead, error) {
@@ -722,30 +840,11 @@ func ReadKnownBackupTaskchains(ctx context.Context, client *http.Client, endpoin
 			return fail(ErrBackupMonitoringRequest, err)
 		}
 		read.Requests++
-		if !utf8.Valid(body) {
+		obs, ok := decodeTaskchainObservation(body, id)
+		if !ok {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
-		var response struct {
-			Data *struct {
-				Taskchain *backupTaskchainObservationWire `json:"taskchain"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return fail(ErrBackupMonitoringIncomplete, err)
-		}
-		if response.Data == nil || response.Data.Taskchain == nil {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		source := *response.Data.Taskchain
-		source.ID = strings.ToLower(source.ID)
-		if source.ID != id || !monitoringUUID(source.ID) || source.State == "" || !source.ParentID.present || !source.JobType.present ||
-			!source.StartTime.present || !source.EndTime.present || !source.ProgressedAt.present || !source.TaskAttempts.present {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime, &source.ProgressedAt) {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		read.Observations = append(read.Observations, BackupTaskchainObservation{source: source, collectedAt: time.Now().UTC()})
+		read.Observations = append(read.Observations, obs)
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(ErrBackupMonitoringRequest, err)
@@ -943,6 +1042,119 @@ func (client *Client) ReadProtectionTaskReports(ctx context.Context, options Bac
 	return ReadProtectionTaskReports(ctx, client.httpClient, client.endpoint, options)
 }
 
+type taskReportReadPlan struct {
+	scope       BackupActivityScope
+	sourceScope BackupActivityScope
+	workloadSet map[string]bool
+	clusterSet  map[string]bool
+	statuses    []string
+	statusSet   map[string]bool
+	taskTypes   []string
+	typeSet     map[string]bool
+	filters     map[string]any
+	start       time.Time
+	end         time.Time
+	limits      BackupActivityReadLimits
+}
+
+func prepareTaskReportReadPlan(ctx context.Context, client *http.Client, endpoint string, options BackupTaskReportReadOptions) (taskReportReadPlan, error) {
+	workloads, workloadSet, validWorkloads := monitoringScopeIDs(options.Scope.WorkloadIDs)
+	clusters, clusterSet, validClusters := monitoringScopeIDs(options.Scope.ClusterIDs)
+	statuses, statusSet, validStatuses := monitoringReportSelections(options.Statuses)
+	types, typeSet, validTypes := monitoringReportSelections(options.TaskTypes)
+	plan := taskReportReadPlan{
+		scope:       BackupActivityScope{WorkloadIDs: workloads, ClusterIDs: clusters},
+		sourceScope: BackupActivityScope{ClusterIDs: append([]string(nil), clusters...)},
+		workloadSet: workloadSet,
+		clusterSet:  clusterSet,
+		statuses:    statuses,
+		statusSet:   statusSet,
+		taskTypes:   types,
+		typeSet:     typeSet,
+		start:       options.Start,
+		end:         options.End,
+		limits:      options.Limits,
+	}
+	_, startOffset := options.Start.Zone()
+	_, endOffset := options.End.Zone()
+	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(clusters) == 0 || !validStatuses || !validTypes ||
+		options.Start.IsZero() || options.End.IsZero() || !options.Start.Before(options.End) || startOffset != 0 || endOffset != 0 ||
+		options.Start.Year() < 0 || options.End.Year() > 9999 || !monitoringLimitsValid(options.Limits) {
+		return plan, errors.New("invalid scope, selection, window, or read limits")
+	}
+	if err := ValidateEndpoint(endpoint); err != nil {
+		return plan, err
+	}
+	plan.filters = map[string]any{
+		"clusterUuid": clusters, "taskCategory": []string{"Protection"}, "taskStatus": statuses, "taskType": types,
+		"time_gt": options.Start.UTC().Format(time.RFC3339Nano), "time_lt": options.End.UTC().Format(time.RFC3339Nano),
+	}
+	return plan, nil
+}
+
+func decodeTaskReportPage(body []byte, pageSize int) (*inventoryConnection[backupTaskReportWire], bool) {
+	if !utf8.Valid(body) {
+		return nil, false
+	}
+	var response struct {
+		Data *struct {
+			Connection *inventoryConnection[backupTaskReportWire] `json:"taskDetailConnection"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, false
+	}
+	if response.Data == nil || !inventoryComplete(response.Data.Connection, pageSize) {
+		return nil, false
+	}
+	return response.Data.Connection, true
+}
+
+func (p *taskReportReadPlan) validateRow(source *backupTaskReportWire, seenRows map[string]bool) (BackupTaskReportObservation, bool) {
+	if source == nil {
+		return BackupTaskReportObservation{}, false
+	}
+	source.WorkloadID = strings.ToLower(source.WorkloadID)
+	source.ClusterID = strings.ToLower(source.ClusterID)
+	if !monitoringUUID(source.WorkloadID) || !monitoringUUID(source.ClusterID) || !p.clusterSet[source.ClusterID] ||
+		source.Category != "Protection" || !p.typeSet[source.Type] || !p.statusSet[source.Status] {
+		return BackupTaskReportObservation{}, false
+	}
+	if !source.RowID.present || !source.ReportJobInstanceID.present || !source.StartTime.present || !source.EndTime.present ||
+		!source.Duration.present || !source.DataTransferred.present || !source.LogicalBytes.present || !source.PhysicalBytes.present ||
+		len(source.ReportJobInstanceID.value) > maxCursorBytes {
+		return BackupTaskReportObservation{}, false
+	}
+	if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime) ||
+		!source.EndTime.known || !source.EndTime.value.After(p.start) || !source.EndTime.value.Before(p.end) {
+		return BackupTaskReportObservation{}, false
+	}
+	rowKey, err := json.Marshal([]any{source.ClusterID, source.WorkloadID, source.RowID, source.ReportJobInstanceID, source.Type})
+	if err != nil || seenRows[string(rowKey)] {
+		return BackupTaskReportObservation{}, false
+	}
+	seenRows[string(rowKey)] = true
+	return BackupTaskReportObservation{source: *source, collectedAt: time.Now().UTC()}, true
+}
+
+func (p *taskReportReadPlan) appendTaskReportPage(read *BackupTaskReportRead, nodes []*backupTaskReportWire, seenRows map[string]bool) BackupMonitoringErrorCode {
+	for _, source := range nodes {
+		observation, valid := p.validateRow(source, seenRows)
+		if !valid {
+			return ErrBackupMonitoringIncomplete
+		}
+		if read.ScannedResults >= p.limits.MaxResults {
+			return ErrBackupMonitoringLimit
+		}
+		read.ScannedResults++
+		if len(p.workloadSet) == 0 || p.workloadSet[source.WorkloadID] {
+			read.Observations = append(read.Observations, observation)
+			read.Results++
+		}
+	}
+	return ""
+}
+
 func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoint string, options BackupTaskReportReadOptions) (BackupTaskReportRead, error) {
 	read := BackupTaskReportRead{Start: options.Start, End: options.End}
 	fail := func(code BackupMonitoringErrorCode, cause error) (BackupTaskReportRead, error) {
@@ -953,27 +1165,12 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 		}
 		return read, backupMonitoringFailure(code, cause)
 	}
-	workloads, workloadSet, validWorkloads := monitoringScopeIDs(options.Scope.WorkloadIDs)
-	clusters, clusterSet, validClusters := monitoringScopeIDs(options.Scope.ClusterIDs)
-	statuses, statusSet, validStatuses := monitoringReportSelections(options.Statuses)
-	types, typeSet, validTypes := monitoringReportSelections(options.TaskTypes)
-	read.Scope = BackupActivityScope{WorkloadIDs: workloads, ClusterIDs: clusters}
-	read.SourceScope = BackupActivityScope{ClusterIDs: append([]string(nil), clusters...)}
-	read.Statuses, read.TaskTypes = statuses, types
-	limits := options.Limits
-	_, startOffset := options.Start.Zone()
-	_, endOffset := options.End.Zone()
-	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(clusters) == 0 || !validStatuses || !validTypes ||
-		options.Start.IsZero() || options.End.IsZero() || !options.Start.Before(options.End) || startOffset != 0 || endOffset != 0 ||
-		options.Start.Year() < 0 || options.End.Year() > 9999 || !monitoringLimitsValid(limits) {
-		return fail(ErrBackupMonitoringOptions, errors.New("invalid scope, selection, window, or read limits"))
-	}
-	if err := ValidateEndpoint(endpoint); err != nil {
+	plan, err := prepareTaskReportReadPlan(ctx, client, endpoint, options)
+	read.Scope = plan.scope
+	read.SourceScope = plan.sourceScope
+	read.Statuses, read.TaskTypes = plan.statuses, plan.taskTypes
+	if err != nil {
 		return fail(ErrBackupMonitoringOptions, err)
-	}
-	filters := map[string]any{
-		"clusterUuid": clusters, "taskCategory": []string{"Protection"}, "taskStatus": statuses, "taskType": types,
-		"time_gt": options.Start.UTC().Format(time.RFC3339Nano), "time_lt": options.End.UTC().Format(time.RFC3339Nano),
 	}
 	const query = `query RSCProtectionTaskReports($first: Int!, $after: String, $filter: TaskDetailFilterInput!) {
 		taskDetailConnection(first: $first, after: $after, filter: $filter, sortBy: EndTime) {
@@ -982,81 +1179,29 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 			pageInfo { endCursor hasNextPage }
 		}
 	}`
-	ctx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
+	ctx, cancel := context.WithTimeout(ctx, plan.limits.MaxDuration)
 	defer cancel()
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupTaskReportObservation, 0)
 	var after *string
 	seenCursors, seenRows := make(map[string]bool), make(map[string]bool)
 	for {
-		if read.Pages >= limits.MaxPages {
-			return fail(ErrBackupMonitoringLimit, nil)
+		body, failCode, reqErr := fetchMonitoringPage(ctx, client, endpoint, query,
+			map[string]any{"first": plan.limits.PageSize, "after": after, "filter": plan.filters},
+			&read.Pages, &read.ResponseBytes, plan.limits.MaxPages)
+		if failCode != "" {
+			return fail(failCode, reqErr)
 		}
-		body, _, err := request(ctx, client, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filter": filters}, nil, 1)
-		if err != nil {
-			if errors.Is(err, errResponseTooLarge) {
-				read.Pages++
-				read.ResponseBytes += len(body)
-				return fail(ErrBackupMonitoringLimit, err)
-			}
-			return fail(ErrBackupMonitoringRequest, err)
-		}
-		read.Pages++
-		read.ResponseBytes += len(body)
-		if !utf8.Valid(body) {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		var response struct {
-			Data *struct {
-				Connection *inventoryConnection[backupTaskReportWire] `json:"taskDetailConnection"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return fail(ErrBackupMonitoringIncomplete, err)
-		}
-		if response.Data == nil || !inventoryComplete(response.Data.Connection, limits.PageSize) {
-			return fail(ErrBackupMonitoringIncomplete, nil)
-		}
-		connection := response.Data.Connection
-		for _, source := range *connection.Nodes {
-			if source == nil {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			source.WorkloadID, source.ClusterID = strings.ToLower(source.WorkloadID), strings.ToLower(source.ClusterID)
-			if !monitoringUUID(source.WorkloadID) || !monitoringUUID(source.ClusterID) || !clusterSet[source.ClusterID] ||
-				source.Category != "Protection" || !typeSet[source.Type] || !statusSet[source.Status] ||
-				!source.RowID.present || !source.ReportJobInstanceID.present || !source.StartTime.present || !source.EndTime.present ||
-				!source.Duration.present || !source.DataTransferred.present || !source.LogicalBytes.present || !source.PhysicalBytes.present ||
-				len(source.ReportJobInstanceID.value) > maxCursorBytes {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			if !monitoringNormalizeTimestamps(&source.StartTime, &source.EndTime) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			if !source.EndTime.known || !source.EndTime.value.After(options.Start) || !source.EndTime.value.Before(options.End) {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			observation := BackupTaskReportObservation{source: *source, collectedAt: time.Now().UTC()}
-			rowKey, err := json.Marshal([]any{source.ClusterID, source.WorkloadID, source.RowID, source.ReportJobInstanceID, source.Type})
-			if err != nil {
-				return fail(ErrBackupMonitoringIncomplete, err)
-			}
-			if seenRows[string(rowKey)] {
-				return fail(ErrBackupMonitoringIncomplete, nil)
-			}
-			if read.ScannedResults >= limits.MaxResults {
-				return fail(ErrBackupMonitoringLimit, nil)
-			}
-			seenRows[string(rowKey)] = true
-			read.ScannedResults++
-			if len(workloadSet) == 0 || workloadSet[source.WorkloadID] {
-				read.Observations = append(read.Observations, observation)
-				read.Results++
-			}
-		}
-		continuation, nextAfter, hasMore, ok := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
-		read.Continuation = continuation
+		connection, ok := decodeTaskReportPage(body, plan.limits.PageSize)
 		if !ok {
+			return fail(ErrBackupMonitoringIncomplete, nil)
+		}
+		if code := plan.appendTaskReportPage(&read, *connection.Nodes, seenRows); code != "" {
+			return fail(code, nil)
+		}
+		continuation, nextAfter, hasMore, validCursor := monitoringAdvanceCursor(seenCursors, connection.PageInfo)
+		read.Continuation = continuation
+		if !validCursor {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
 		if !hasMore {

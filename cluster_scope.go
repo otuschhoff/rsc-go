@@ -61,49 +61,52 @@ const (
 
 // ClassifyError maps an rsc-go or transport error into a stable ErrorKind.
 func ClassifyError(err error) ErrorKind {
-	if err == nil {
+	switch {
+	case err == nil:
 		return ErrorKindNone
-	}
-	if errors.Is(err, context.Canceled) {
+	case errors.Is(err, context.Canceled):
 		return ErrorKindCancelled
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	case errors.Is(err, context.DeadlineExceeded):
 		return ErrorKindTimeout
-	}
-	if errors.Is(err, ErrIncompleteCluster) ||
-		errors.Is(err, ErrInvalidIntrospection) ||
-		errors.Is(err, ErrIncompleteInventory) ||
-		errors.Is(err, ErrIncompleteNodeStats) ||
-		errors.Is(err, errResponseTooLarge) {
-		return ErrorKindInvalid
-	}
-	if errors.Is(err, ErrBackupMonitoringDenied) {
+	case errors.Is(err, ErrBackupMonitoringDenied):
 		return ErrorKindDenied
-	}
-	if errors.Is(err, ErrBackupMonitoringOptions) ||
-		errors.Is(err, ErrBackupMonitoringIncomplete) ||
-		errors.Is(err, ErrBackupMonitoringLimit) {
+	case isInvalidScopeError(err):
 		return ErrorKindInvalid
 	}
 	if requestErr, ok := errors.AsType[*RequestError](err); ok {
-		switch {
-		case requestErr.StatusCode == http.StatusUnauthorized || requestErr.StatusCode == http.StatusForbidden:
-			return ErrorKindDenied
-		case requestErr.StatusCode == http.StatusTooManyRequests ||
-			(requestErr.StatusCode >= http.StatusInternalServerError && requestErr.StatusCode < 600):
-			return ErrorKindTransient
-		case requestErr.StatusCode != 0:
-			return ErrorKindPermanent
-		}
-		if _, isNet := errors.AsType[net.Error](err); isNet {
-			return ErrorKindTransient
-		}
-		return ErrorKindTransport
+		return classifyRequestError(requestErr, err)
 	}
 	if _, isNet := errors.AsType[net.Error](err); isNet {
 		return ErrorKindTransient
 	}
 	return ErrorKindPermanent
+}
+
+func isInvalidScopeError(err error) bool {
+	return errors.Is(err, ErrIncompleteCluster) ||
+		errors.Is(err, ErrInvalidIntrospection) ||
+		errors.Is(err, ErrIncompleteInventory) ||
+		errors.Is(err, ErrIncompleteNodeStats) ||
+		errors.Is(err, errResponseTooLarge) ||
+		errors.Is(err, ErrBackupMonitoringOptions) ||
+		errors.Is(err, ErrBackupMonitoringIncomplete) ||
+		errors.Is(err, ErrBackupMonitoringLimit)
+}
+
+func classifyRequestError(requestErr *RequestError, err error) ErrorKind {
+	switch {
+	case requestErr.StatusCode == http.StatusUnauthorized || requestErr.StatusCode == http.StatusForbidden:
+		return ErrorKindDenied
+	case requestErr.StatusCode == http.StatusTooManyRequests ||
+		(requestErr.StatusCode >= http.StatusInternalServerError && requestErr.StatusCode < 600):
+		return ErrorKindTransient
+	case requestErr.StatusCode != 0:
+		return ErrorKindPermanent
+	}
+	if _, isNet := errors.AsType[net.Error](err); isNet {
+		return ErrorKindTransient
+	}
+	return ErrorKindTransport
 }
 
 //nolint:ireturn // generic helper returns the caller-selected concrete cluster value type

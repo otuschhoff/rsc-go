@@ -175,7 +175,7 @@ func TestRequestRetryClassificationWithJSONErrors(t *testing.T) {
 			}))
 			defer server.Close()
 			var response struct{ Data struct{ OK bool } }
-			err := ExecuteSLAGraphQL(t.Context(), server.Client(), server.URL, "query Check { ok }", &response)
+			err := executeSLAGraphQL(t.Context(), server.Client(), server.URL, "query Check { ok }", &response)
 			if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
 				if err != nil || attempts != 3 || !response.Data.OK {
 					t.Fatalf("transient JSON failure was not retried: attempts=%d response=%v err=%v", attempts, response, err)
@@ -366,7 +366,7 @@ func TestRequestRetryRespectsContextCancelDuringBackoff(t *testing.T) {
 		cancel()
 	}))
 	defer server.Close()
-	err := ExecuteSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil)
+	err := executeSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil)
 	if !errors.Is(err, context.Canceled) || attempts != 1 {
 		t.Fatalf("canceled retry backoff: attempts=%d err=%v, want 1/context.Canceled", attempts, err)
 	}
@@ -389,7 +389,7 @@ func TestRequestOptionsSlogLogger(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	ctx := WithRequestOptions(t.Context(), RequestOptions{Logger: logger})
-	if err := ExecuteSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil); err != nil {
+	if err := executeSLAGraphQL(ctx, server.Client(), server.URL, "query Check { ok }", nil); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	logged := buf.String()

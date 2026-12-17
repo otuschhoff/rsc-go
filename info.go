@@ -240,6 +240,46 @@ func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpo
 	return infos, nil
 }
 
+type slaDomainGQLNode struct {
+	ID               string              `json:"id"`
+	Name             string              `json:"name"`
+	IsDefault        bool                `json:"isDefault"`
+	ObjectTypes      []string            `json:"objectTypes"`
+	SnapshotSchedule SLASnapshotSchedule `json:"snapshotSchedule"`
+	ArchivalSpecs    []SLAArchivalSpec   `json:"archivalSpecs"`
+	CDMID            string              `json:"cdmId"`
+	Cluster          struct {
+		Name string `json:"name"`
+	} `json:"cluster"`
+	ArchivalSpec SLAClusterArchivalSpec `json:"archivalSpec"`
+}
+
+func decodeSLAPolicyNode(node slaDomainGQLNode) SLAPolicy {
+	policy := SLAPolicy{
+		ID:            strings.TrimSpace(node.ID),
+		Name:          strings.TrimSpace(node.Name),
+		Schedule:      SummarizeSchedule(node.SnapshotSchedule),
+		Retention:     SummarizeRetention(node.SnapshotSchedule),
+		RetentionDays: RetentionDays(node.SnapshotSchedule),
+	}
+	if strings.TrimSpace(node.CDMID) != "" {
+		policy.Kind = "cluster"
+		if policy.ID == "" {
+			policy.ID = strings.TrimSpace(node.CDMID)
+		}
+		policy.Cluster = strings.TrimSpace(node.Cluster.Name)
+		if spec := node.ArchivalSpec; spec.ArchivalLocationName != "" || spec.Threshold != 0 {
+			policy.Archive = fmt.Sprintf("after %d %s: %s", spec.Threshold, strings.TrimSpace(spec.ThresholdUnit), unknownIfEmpty(spec.ArchivalLocationName))
+		}
+		return policy
+	}
+	policy.Kind = "global"
+	policy.ObjectTypes = node.ObjectTypes
+	policy.Archive = SummarizeArchival(node.ArchivalSpecs)
+	policy.Default = node.IsDefault
+	return policy
+}
+
 func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string) ([]SLAPolicy, error) {
 	const query = `query OpsctlListSLA($after: String) { slaDomains(first: 100, after: $after) { nodes { id name ... on GlobalSlaReply { isDefault objectTypes snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } archivalSpecs { threshold thresholdUnit storageSetting { name } } } ... on ClusterSlaDomain { cdmId cluster { name } snapshotSchedule { minute { basicSchedule { frequency retention retentionUnit } } hourly { basicSchedule { frequency retention retentionUnit } } daily { basicSchedule { frequency retention retentionUnit } } weekly { basicSchedule { frequency retention retentionUnit } } monthly { basicSchedule { frequency retention retentionUnit } } quarterly { basicSchedule { frequency retention retentionUnit } } yearly { basicSchedule { frequency retention retentionUnit } } } archivalSpec { threshold thresholdUnit archivalLocationName } } } pageInfo { endCursor hasNextPage } } }`
 
@@ -258,19 +298,7 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 		var gqlResp struct {
 			Data struct {
 				SLADomains struct {
-					Nodes []struct {
-						ID               string              `json:"id"`
-						Name             string              `json:"name"`
-						IsDefault        bool                `json:"isDefault"`
-						ObjectTypes      []string            `json:"objectTypes"`
-						SnapshotSchedule SLASnapshotSchedule `json:"snapshotSchedule"`
-						ArchivalSpecs    []SLAArchivalSpec   `json:"archivalSpecs"`
-						CDMID            string              `json:"cdmId"`
-						Cluster          struct {
-							Name string `json:"name"`
-						} `json:"cluster"`
-						ArchivalSpec SLAClusterArchivalSpec `json:"archivalSpec"`
-					} `json:"nodes"`
+					Nodes    []slaDomainGQLNode `json:"nodes"`
 					PageInfo struct {
 						EndCursor   *string `json:"endCursor"`
 						HasNextPage bool    `json:"hasNextPage"`
@@ -287,29 +315,7 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 		}
 
 		for _, node := range gqlResp.Data.SLADomains.Nodes {
-			policy := SLAPolicy{ID: strings.TrimSpace(node.ID), Name: strings.TrimSpace(node.Name)}
-			if strings.TrimSpace(node.CDMID) != "" {
-				policy.Kind = "cluster"
-				if policy.ID == "" {
-					policy.ID = strings.TrimSpace(node.CDMID)
-				}
-				policy.Cluster = strings.TrimSpace(node.Cluster.Name)
-				policy.Schedule = SummarizeSchedule(node.SnapshotSchedule)
-				policy.Retention = SummarizeRetention(node.SnapshotSchedule)
-				policy.RetentionDays = RetentionDays(node.SnapshotSchedule)
-				if spec := node.ArchivalSpec; spec.ArchivalLocationName != "" || spec.Threshold != 0 {
-					policy.Archive = fmt.Sprintf("after %d %s: %s", spec.Threshold, strings.TrimSpace(spec.ThresholdUnit), UnknownIfEmpty(spec.ArchivalLocationName))
-				}
-			} else {
-				policy.Kind = "global"
-				policy.ObjectTypes = node.ObjectTypes
-				policy.Schedule = SummarizeSchedule(node.SnapshotSchedule)
-				policy.Retention = SummarizeRetention(node.SnapshotSchedule)
-				policy.RetentionDays = RetentionDays(node.SnapshotSchedule)
-				policy.Archive = SummarizeArchival(node.ArchivalSpecs)
-				policy.Default = node.IsDefault
-			}
-			policies = append(policies, policy)
+			policies = append(policies, decodeSLAPolicyNode(node))
 		}
 
 		pageInfo := gqlResp.Data.SLADomains.PageInfo
@@ -416,14 +422,6 @@ func SummarizeArchival(specs []SLAArchivalSpec) string {
 		parts = append(parts, fmt.Sprintf("after %d %s: %s", spec.Threshold, strings.TrimSpace(spec.ThresholdUnit), location))
 	}
 	return strings.Join(parts, "; ")
-}
-
-func ClusterFilterArgument(cluster string) string {
-	clusterName := strings.TrimSpace(cluster)
-	if clusterName == "" || clusterName == "%" {
-		return ""
-	}
-	return fmt.Sprintf("filter: {name: %q}, ", clusterName)
 }
 
 func FilterClusterInfos(infos []ClusterInfo, clusterName string) []ClusterInfo {
@@ -560,6 +558,27 @@ func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint strin
 	return dfs, nil
 }
 
+type healthHardwareGQL struct {
+	IsHealthy  bool   `json:"isHealthy"`
+	Message    string `json:"message"`
+	PolicyName string `json:"policyName"`
+}
+
+func summarizeHardwareHealth(entries []healthHardwareGQL) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if policy := strings.TrimSpace(entry.PolicyName); policy != "" {
+			parts = append(parts, policy)
+		} else if message := strings.TrimSpace(entry.Message); message != "" {
+			parts = append(parts, message)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
 func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint string, clusterName string) ([]HealthInfo, error) {
 	varDecl, filterArg, variables := clusterNameFilter(clusterName)
 	query := fmt.Sprintf(`query OpsctlRSCHealth%s { clusterConnection(%sfirst: 100) { nodes { id name status subStatus passesConnectivityCheck clusterNodeConnection(first: 100) { nodes { id hostname ipAddress status subStatus platformType role hardwareHealth { isHealthy message policyName } needsInspection } } clusterDiskConnection(first: 100) { nodes { diskId nodeId status path raidStatus raidType diskMode diskType } } } } }`, varDecl, filterArg)
@@ -582,19 +601,15 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 					} `json:"globalManagerConnectivityStatus"`
 					ClusterNodeConnection struct {
 						Nodes []struct {
-							ID             string `json:"id"`
-							Hostname       string `json:"hostname"`
-							IPAddress      string `json:"ipAddress"`
-							Status         string `json:"status"`
-							SubStatus      string `json:"subStatus"`
-							PlatformType   string `json:"platformType"`
-							Role           string `json:"role"`
-							HardwareHealth []struct {
-								IsHealthy  bool   `json:"isHealthy"`
-								Message    string `json:"message"`
-								PolicyName string `json:"policyName"`
-							} `json:"hardwareHealth"`
-							NeedsInspection bool `json:"needsInspection"`
+							ID              string              `json:"id"`
+							Hostname        string              `json:"hostname"`
+							IPAddress       string              `json:"ipAddress"`
+							Status          string              `json:"status"`
+							SubStatus       string              `json:"subStatus"`
+							PlatformType    string              `json:"platformType"`
+							Role            string              `json:"role"`
+							HardwareHealth  []healthHardwareGQL `json:"hardwareHealth"`
+							NeedsInspection bool                `json:"needsInspection"`
 						} `json:"nodes"`
 					} `json:"clusterNodeConnection"`
 					ClusterDiskConnection struct {
@@ -626,19 +641,20 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 
 	healths := make([]HealthInfo, 0, len(gqlResp.Data.ClusterConnection.Nodes))
 	for _, cluster := range gqlResp.Data.ClusterConnection.Nodes {
+		connectivity := "DISCONNECTED"
+		if cluster.PassesConnectivityCheck {
+			connectivity = "CONNECTED"
+		}
 		health := HealthInfo{
 			ClusterID:     strings.TrimSpace(cluster.ID),
 			ClusterName:   strings.TrimSpace(cluster.Name),
 			OverallStatus: strings.TrimSpace(cluster.Status),
+			Connectivity:  connectivity,
+			Nodes:         make([]HealthNode, 0, len(cluster.ClusterNodeConnection.Nodes)),
+			Disks:         make([]HealthDisk, 0, len(cluster.ClusterDiskConnection.Nodes)),
 		}
-		if cluster.PassesConnectivityCheck {
-			health.Connectivity = "CONNECTED"
-		} else {
-			health.Connectivity = "DISCONNECTED"
-		}
-
 		for _, node := range cluster.ClusterNodeConnection.Nodes {
-			healthNode := HealthNode{
+			health.Nodes = append(health.Nodes, HealthNode{
 				ID:              strings.TrimSpace(node.ID),
 				Hostname:        strings.TrimSpace(node.Hostname),
 				IPAddress:       strings.TrimSpace(node.IPAddress),
@@ -646,22 +662,9 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 				SubStatus:       strings.TrimSpace(node.SubStatus),
 				Classification:  strings.ToLower(strings.TrimSpace(node.PlatformType)),
 				Role:            strings.TrimSpace(node.Role),
+				HardwareHealth:  summarizeHardwareHealth(node.HardwareHealth),
 				NeedsInspection: node.NeedsInspection,
-			}
-			if len(node.HardwareHealth) > 0 {
-				parts := make([]string, 0, len(node.HardwareHealth))
-				for _, healthPolicy := range node.HardwareHealth {
-					if policy := strings.TrimSpace(healthPolicy.PolicyName); policy != "" {
-						parts = append(parts, policy)
-					} else if message := strings.TrimSpace(healthPolicy.Message); message != "" {
-						parts = append(parts, message)
-					}
-				}
-				if len(parts) > 0 {
-					healthNode.HardwareHealth = strings.Join(parts, "; ")
-				}
-			}
-			health.Nodes = append(health.Nodes, healthNode)
+			})
 		}
 		for _, disk := range cluster.ClusterDiskConnection.Nodes {
 			health.Disks = append(health.Disks, HealthDisk{
@@ -720,7 +723,7 @@ func NormalizeDiskMedia(diskType string, diskMode string) string {
 	}
 }
 
-func UnknownIfEmpty(value string) string {
+func unknownIfEmpty(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "unknown"

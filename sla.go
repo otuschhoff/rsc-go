@@ -173,12 +173,12 @@ func FetchSLADetail(ctx context.Context, client *http.Client, endpoint, id strin
 	return *response.Data.SLADomain, nil
 }
 
-func ExecuteSLAGraphQL(ctx context.Context, client *http.Client, endpoint, query string, result any) error {
+func executeSLAGraphQL(ctx context.Context, client *http.Client, endpoint, query string, result any) error {
 	_, _, err := request(ctx, client, endpoint, query, nil, result, slaRetryAttempts)
 	return err
 }
 
-func SLARetryableStatus(status int) bool {
+func isRetryableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 }
 
@@ -236,125 +236,168 @@ func FetchSLAAssignmentsWithNAS(ctx context.Context, client *http.Client, endpoi
 	return assignments, nil
 }
 
-func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
+type slaFilesetTemplateGQL struct {
+	ID                   string                `json:"id"`
+	Name                 string                `json:"name"`
+	Includes             []string              `json:"includes"`
+	EffectiveSLA         FilesetSLA            `json:"effectiveSlaDomain"`
+	ConfiguredSLA        FilesetSLA            `json:"configuredSlaDomain"`
+	Cluster              FilesetCluster        `json:"cluster"`
+	DescendantConnection slaFilesetDescendants `json:"descendantConnection"`
+}
+
+type slaFilesetDescendants struct {
+	Nodes []struct {
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		PhysicalPath []struct {
+			Name string `json:"name"`
+			FID  string `json:"fid"`
+		} `json:"physicalPath"`
+		EffectiveSLA  FilesetSLA     `json:"effectiveSlaDomain"`
+		ConfiguredSLA FilesetSLA     `json:"configuredSlaDomain"`
+		Cluster       FilesetCluster `json:"cluster"`
+	} `json:"nodes"`
+}
+
+func resolveFilesetInstanceSLA(instanceEffective, instanceConfigured, templateEffective, templateConfigured FilesetSLA, slaID string) (FilesetSLA, bool) {
+	effectiveSLA := instanceEffective
+	if instanceConfigured.ID == slaID {
+		effectiveSLA = instanceConfigured
+	}
+	if effectiveSLA.ID == "" || effectiveSLA.ID == FilesetSLAUnprotected {
+		effectiveSLA = templateEffective
+	}
+	if templateConfigured.ID == slaID {
+		effectiveSLA = templateConfigured
+	}
+	return effectiveSLA, effectiveSLA.ID == slaID
+}
+
+func appendSLAFilesetTemplateMatches(dst []SLAAssignment, root, slaID string, template slaFilesetTemplateGQL) []SLAAssignment {
+	for _, instance := range template.DescendantConnection.Nodes {
+		effectiveSLA, ok := resolveFilesetInstanceSLA(instance.EffectiveSLA, instance.ConfiguredSLA, template.EffectiveSLA, template.ConfiguredSLA, slaID)
+		if !ok {
+			continue
+		}
+		cluster := instance.Cluster.Name
+		if cluster == "" {
+			cluster = template.Cluster.Name
+		}
+		paths := make([]string, 0, len(instance.PhysicalPath))
+		for _, p := range instance.PhysicalPath {
+			if name := strings.TrimSpace(p.Name); name != "" {
+				paths = append(paths, name)
+			}
+		}
+		if len(paths) == 0 {
+			paths = append(paths, template.Includes...)
+		}
+		dst = append(dst, SLAAssignment{
+			Kind:              root,
+			Template:          template.Name,
+			Instance:          instance.Name,
+			Path:              strings.Join(paths, ", "),
+			ShareType:         root,
+			Cluster:           cluster,
+			SLAID:             effectiveSLA.ID,
+			SLAName:           effectiveSLA.Name,
+			ConfiguredSLAName: instance.ConfiguredSLA.Name,
+			EffectiveSLAName:  effectiveSLA.Name,
+		})
+	}
+	return dst
+}
+
+func fetchSLAFilesetAssignmentsForRoot(ctx context.Context, client *http.Client, endpoint, root, slaID string) ([]SLAAssignment, error) {
 	const queryTemplate = `query OpsctlSLAAssignments($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id name includes excludes osType shareType cluster { name } configuredSlaDomain { id name } effectiveSlaDomain { id name } descendantConnection { nodes { id name physicalPath { name fid } configuredSlaDomain { id name } effectiveSlaDomain { id name } cluster { name } } } } pageInfo { endCursor hasNextPage } } }`
+	query := fmt.Sprintf(queryTemplate, root)
+	var assignments []SLAAssignment
+	var after *string
+	seenCursors := make(map[string]bool)
+	for pages := 0; ; pages++ {
+		if pages >= maxBoundedPages {
+			return nil, errors.New("RSC SLA fileset assignment pagination exceeded page limit")
+		}
+		var response struct {
+			Data struct {
+				FilesetTemplates struct {
+					Nodes    []slaFilesetTemplateGQL `json:"nodes"`
+					PageInfo struct {
+						EndCursor   string `json:"endCursor"`
+						HasNextPage bool   `json:"hasNextPage"`
+					} `json:"pageInfo"`
+				} `json:"filesetTemplates"`
+			} `json:"data"`
+		}
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+			if IsNotFoundError(err) {
+				logEvent(ctx, slog.LevelDebug, "rsc sla fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
+				return assignments, nil
+			}
+			return nil, err
+		}
+		for _, template := range response.Data.FilesetTemplates.Nodes {
+			assignments = appendSLAFilesetTemplateMatches(assignments, root, slaID, template)
+		}
+		pageInfo := response.Data.FilesetTemplates.PageInfo
+		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA fileset assignment")
+		if err != nil {
+			return nil, err
+		}
+		if !more {
+			return assignments, nil
+		}
+		after = next
+	}
+}
+
+func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
 	var assignments []SLAAssignment
 	for _, root := range []string{FilesetHostRootWindows, FilesetHostRootLinux} {
-		query := fmt.Sprintf(queryTemplate, root)
-		var after *string
-		seenCursors := make(map[string]bool)
-		for pages := 0; ; pages++ {
-			if pages >= maxBoundedPages {
-				return nil, errors.New("RSC SLA fileset assignment pagination exceeded page limit")
-			}
-			var response struct {
-				Data struct {
-					FilesetTemplates struct {
-						Nodes []struct {
-							ID           string   `json:"id"`
-							Name         string   `json:"name"`
-							Includes     []string `json:"includes"`
-							EffectiveSLA struct {
-								ID   string `json:"id"`
-								Name string `json:"name"`
-							} `json:"effectiveSlaDomain"`
-							ConfiguredSLA struct {
-								ID   string `json:"id"`
-								Name string `json:"name"`
-							} `json:"configuredSlaDomain"`
-							DescendantConnection struct {
-								Nodes []struct {
-									ID           string `json:"id"`
-									Name         string `json:"name"`
-									PhysicalPath []struct {
-										Name string `json:"name"`
-										FID  string `json:"fid"`
-									} `json:"physicalPath"`
-									EffectiveSLA struct {
-										ID   string `json:"id"`
-										Name string `json:"name"`
-									} `json:"effectiveSlaDomain"`
-									ConfiguredSLA struct {
-										ID   string `json:"id"`
-										Name string `json:"name"`
-									} `json:"configuredSlaDomain"`
-									Cluster struct {
-										Name string `json:"name"`
-									} `json:"cluster"`
-								} `json:"nodes"`
-							} `json:"descendantConnection"`
-							Cluster struct {
-								Name string `json:"name"`
-							} `json:"cluster"`
-						} `json:"nodes"`
-						PageInfo struct {
-							EndCursor   string `json:"endCursor"`
-							HasNextPage bool   `json:"hasNextPage"`
-						} `json:"pageInfo"`
-					} `json:"filesetTemplates"`
-				} `json:"data"`
-			}
-			if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
-				if IsNotFoundError(err) {
-					logEvent(ctx, slog.LevelDebug, "rsc sla fileset source type not found", slog.String("host_root", root), slog.Any("error", err))
-					break
-				}
-				return nil, err
-			}
-			for _, template := range response.Data.FilesetTemplates.Nodes {
-				for _, instance := range template.DescendantConnection.Nodes {
-					effectiveSLA := instance.EffectiveSLA
-					if instance.ConfiguredSLA.ID == slaID {
-						effectiveSLA = instance.ConfiguredSLA
-					}
-					if effectiveSLA.ID == "" || effectiveSLA.ID == "UNPROTECTED" {
-						effectiveSLA = template.EffectiveSLA
-					}
-					if template.ConfiguredSLA.ID == slaID {
-						effectiveSLA = template.ConfiguredSLA
-					}
-					if effectiveSLA.ID != slaID {
-						continue
-					}
-					cluster := instance.Cluster.Name
-					if cluster == "" {
-						cluster = template.Cluster.Name
-					}
-					paths := make([]string, 0, len(instance.PhysicalPath))
-					for _, p := range instance.PhysicalPath {
-						if name := strings.TrimSpace(p.Name); name != "" {
-							paths = append(paths, name)
-						}
-					}
-					if len(paths) == 0 {
-						paths = append(paths, template.Includes...)
-					}
-					assignments = append(assignments, SLAAssignment{
-						Kind:              root,
-						Template:          template.Name,
-						Instance:          instance.Name,
-						Path:              strings.Join(paths, ", "),
-						ShareType:         root,
-						Cluster:           cluster,
-						SLAID:             effectiveSLA.ID,
-						SLAName:           effectiveSLA.Name,
-						ConfiguredSLAName: instance.ConfiguredSLA.Name,
-						EffectiveSLAName:  effectiveSLA.Name,
-					})
-				}
-			}
-			pageInfo := response.Data.FilesetTemplates.PageInfo
-			next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA fileset assignment")
-			if err != nil {
-				return nil, err
-			}
-			if !more {
-				break
-			}
-			after = next
+		rows, err := fetchSLAFilesetAssignmentsForRoot(ctx, client, endpoint, root, slaID)
+		if err != nil {
+			return nil, err
 		}
+		assignments = append(assignments, rows...)
 	}
 	return assignments, nil
+}
+
+type protectedObjectGQLNode struct {
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	ObjectType     string         `json:"objectType"`
+	EffectiveSLAID string         `json:"effectiveSlaFidOpt"`
+	EffectiveSLA   string         `json:"effectiveSlaOpt"`
+	IsArchived     bool           `json:"isArchived"`
+	IsUnprotected  bool           `json:"isUnprotected"`
+	Cluster        FilesetCluster `json:"cluster"`
+}
+
+func appendProtectedObjectMatches(dst []SLAAssignment, nodes []protectedObjectGQLNode, slaID string) []SLAAssignment {
+	for _, object := range nodes {
+		kind := strings.ToUpper(object.ObjectType)
+		if kind == "NAS_FILESET" || kind == FilesetHostRootNAS || strings.HasPrefix(kind, "NAS_SHARE/") {
+			continue
+		}
+		if object.IsArchived || object.IsUnprotected || object.EffectiveSLAID != slaID {
+			continue
+		}
+		objectPath := strings.TrimSpace(object.ID)
+		if strings.Contains(kind, "NAS") {
+			objectPath = strings.TrimSpace(object.Name)
+		}
+		dst = append(dst, SLAAssignment{
+			Kind:     strings.TrimSpace(object.ObjectType),
+			Instance: strings.TrimSpace(object.Name),
+			Path:     objectPath,
+			Cluster:  strings.TrimSpace(object.Cluster.Name),
+			SLAID:    strings.TrimSpace(object.EffectiveSLAID),
+			SLAName:  strings.TrimSpace(object.EffectiveSLA),
+		})
+	}
+	return dst
 }
 
 func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
@@ -369,18 +412,7 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 		var response struct {
 			Data struct {
 				ProtectedObjects struct {
-					Nodes []struct {
-						ID             string `json:"id"`
-						Name           string `json:"name"`
-						ObjectType     string `json:"objectType"`
-						EffectiveSLAID string `json:"effectiveSlaFidOpt"`
-						EffectiveSLA   string `json:"effectiveSlaOpt"`
-						IsArchived     bool   `json:"isArchived"`
-						IsUnprotected  bool   `json:"isUnprotected"`
-						Cluster        struct {
-							Name string `json:"name"`
-						} `json:"cluster"`
-					} `json:"nodes"`
+					Nodes    []protectedObjectGQLNode `json:"nodes"`
 					PageInfo struct {
 						EndCursor   string `json:"endCursor"`
 						HasNextPage bool   `json:"hasNextPage"`
@@ -395,27 +427,7 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 			}
 			return nil, err
 		}
-		for _, object := range response.Data.ProtectedObjects.Nodes {
-			kind := strings.ToUpper(object.ObjectType)
-			if kind == "NAS_FILESET" || kind == FilesetHostRootNAS || strings.HasPrefix(kind, "NAS_SHARE/") {
-				continue
-			}
-			if object.IsArchived || object.IsUnprotected || object.EffectiveSLAID != slaID {
-				continue
-			}
-			objectPath := strings.TrimSpace(object.ID)
-			if strings.Contains(kind, "NAS") {
-				objectPath = strings.TrimSpace(object.Name)
-			}
-			assignments = append(assignments, SLAAssignment{
-				Kind:     strings.TrimSpace(object.ObjectType),
-				Instance: strings.TrimSpace(object.Name),
-				Path:     objectPath,
-				Cluster:  strings.TrimSpace(object.Cluster.Name),
-				SLAID:    strings.TrimSpace(object.EffectiveSLAID),
-				SLAName:  strings.TrimSpace(object.EffectiveSLA),
-			})
-		}
+		assignments = appendProtectedObjectMatches(assignments, response.Data.ProtectedObjects.Nodes, slaID)
 		pageInfo := response.Data.ProtectedObjects.PageInfo
 		next, more, err := advanceCursor(seenCursors, pageInfo.HasNextPage, &pageInfo.EndCursor, "SLA protected objects")
 		if err != nil {
@@ -499,7 +511,7 @@ func appendSLANASObjectAssignments(ctx context.Context, client *http.Client, end
 			} `json:"nasNamespaces"`
 		} `json:"data"`
 	}
-	if err := ExecuteSLAGraphQL(ctx, client, endpoint, nasObjectQuery, &nasObjectResponse); err != nil {
+	if err := executeSLAGraphQL(ctx, client, endpoint, nasObjectQuery, &nasObjectResponse); err != nil {
 		if IsNotFoundError(err) {
 			logEvent(ctx, slog.LevelDebug, "rsc sla NAS systems or namespaces unavailable", slog.Any("error", err))
 			return assignments, nil

@@ -794,42 +794,42 @@ func TestFilterRSCSnapshots(t *testing.T) {
 		{ID: "s3", Path: "/vol/data3", Volume: "data3", SVM: "svm1", SLAName: "Daily-Gold", ShareType: "NFS", Date: t3, Storage: "migrating"},
 	}
 
-	got := FilterSnapshots(rows, "data2", "", "", "", time.Time{}, time.Time{}, nil, "", "", "")
+	got := FilterSnapshots(rows, SnapshotFilters{SearchTerm: "data2"}, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].ID != "s2" {
 		t.Fatalf("filter by search term data2 = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "Daily-Gold", "", "", time.Time{}, time.Time{}, nil, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{SLA: "Daily-Gold"}, time.Time{}, time.Time{})
 	if len(got) != 2 {
 		t.Fatalf("filter by SLA Daily-Gold = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "data3", "", time.Time{}, time.Time{}, nil, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{Volume: "data3"}, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].ID != "s3" {
 		t.Fatalf("filter by Volume data3 = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "", "svm1", time.Time{}, time.Time{}, nil, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{SVM: "svm1"}, time.Time{}, time.Time{})
 	if len(got) != 2 {
 		t.Fatalf("filter by SVM svm1 = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "", "", t2, time.Time{}, nil, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{}, t2, time.Time{})
 	if len(got) != 2 || got[0].ID != "s2" || got[1].ID != "s3" {
 		t.Fatalf("filter by since t2 = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "", "", time.Time{}, t2, nil, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{}, time.Time{}, t2)
 	if len(got) != 2 || got[0].ID != "s1" || got[1].ID != "s2" {
 		t.Fatalf("filter by till t2 = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "", "", time.Time{}, time.Time{}, []string{"SMB"}, "", "", "")
+	got = FilterSnapshots(rows, SnapshotFilters{Types: []string{"SMB"}}, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].ID != "s2" {
 		t.Fatalf("filter by Type SMB = %#v", got)
 	}
 
-	got = FilterSnapshots(rows, "", "", "", "", time.Time{}, time.Time{}, nil, "", "archiv", "")
+	got = FilterSnapshots(rows, SnapshotFilters{Storage: "archiv"}, time.Time{}, time.Time{})
 	if len(got) != 1 || got[0].ID != "s2" {
 		t.Fatalf("filter by Storage archiv = %#v", got)
 	}

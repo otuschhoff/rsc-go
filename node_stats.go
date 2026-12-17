@@ -55,10 +55,7 @@ func (client *Client) NodeStats(ctx context.Context, filter string, options Node
 	return FetchNodeStatsForCluster(ctx, client.httpClient, client.endpoint, filter, options)
 }
 
-func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint, clusterName string, options NodeStatsOptions) ([]ClusterNodeStatsInfo, error) {
-	if ctx == nil || client == nil {
-		return nil, ErrIncompleteNodeStats
-	}
+func prepareNodeStatsQuery(clusterName string, options NodeStatsOptions) (string, map[string]any, NodeStatsOptions, error) {
 	if options.MaxPages == 0 {
 		options.MaxPages = 10
 	}
@@ -66,21 +63,18 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 		options.MaxSamples = maxBoundedResults
 	}
 	if options.MaxPages < 1 || options.MaxPages > 10 || options.MaxSamples < 1 || options.MaxSamples > maxBoundedResults {
-		return nil, ErrIncompleteNodeStats
+		return "", nil, options, ErrIncompleteNodeStats
 	}
-	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
-	defer cancel()
 	if options.Start.IsZero() != options.End.IsZero() || (!options.Start.IsZero() && !options.Start.Before(options.End)) {
-		return nil, errors.New("RSC node statistics require both start and end, with start before end")
+		return "", nil, options, errors.New("RSC node statistics require both start and end, with start before end")
 	}
 	switch options.Aggregation {
 	case "", "AVERAGE", "MAX", "UNDEFINED":
 	default:
-		return nil, fmt.Errorf("invalid RSC node statistics aggregation %q", options.Aggregation)
+		return "", nil, options, fmt.Errorf("invalid RSC node statistics aggregation %q", options.Aggregation)
 	}
 	variables := map[string]any{"after": nil, "timeRange": nil, "aggregation": nil, "nodeID": nil}
-	filterVarDecl := ""
-	filterArg := ""
+	filterVarDecl, filterArg := "", ""
 	if cluster := strings.TrimSpace(clusterName); cluster != "" && cluster != "%" {
 		filterVarDecl = ", $clusterName: String"
 		filterArg = "filter: {name: $clusterName}, "
@@ -111,69 +105,105 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			pageInfo { endCursor hasNextPage }
 		}
 	}`, filterVarDecl, filterArg, extended)
+	return query, variables, options, nil
+}
+
+type nodeStatsPage struct {
+	clusters    []ClusterNodeStatsInfo
+	sampleCount int
+	hasNext     bool
+	endCursor   *string
+}
+
+func decodeNodeStatsPage(body []byte, remainingSamples int) (nodeStatsPage, error) {
+	var response struct {
+		Data *struct {
+			ClusterConnection *struct {
+				Nodes *[]struct {
+					ID      string      `json:"id"`
+					Name    string      `json:"name"`
+					Samples []NodeStats `json:"clusterNodeStats"`
+				} `json:"nodes"`
+				PageInfo *struct {
+					EndCursor   *string `json:"endCursor"`
+					HasNextPage *bool   `json:"hasNextPage"`
+				} `json:"pageInfo"`
+			} `json:"clusterConnection"`
+		} `json:"data"`
+		Errors []GraphQLError `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nodeStatsPage{}, fmt.Errorf("parse RSC node statistics response: %w", err)
+	}
+	if len(response.Errors) > 0 {
+		return nodeStatsPage{}, fmt.Errorf("RSC GraphQL error: %s", response.Errors[0].Message)
+	}
+	if response.Data == nil || response.Data.ClusterConnection == nil {
+		return nodeStatsPage{}, ErrIncompleteNodeStats
+	}
+	connection := response.Data.ClusterConnection
+	if connection.Nodes == nil || len(*connection.Nodes) > maxPageSize || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
+		return nodeStatsPage{}, ErrIncompleteNodeStats
+	}
+	page := nodeStatsPage{
+		clusters:  make([]ClusterNodeStatsInfo, 0, len(*connection.Nodes)),
+		hasNext:   *connection.PageInfo.HasNextPage,
+		endCursor: connection.PageInfo.EndCursor,
+	}
+	for _, cluster := range *connection.Nodes {
+		if len(cluster.Samples) > remainingSamples-page.sampleCount {
+			return nodeStatsPage{}, ErrIncompleteNodeStats
+		}
+		page.sampleCount += len(cluster.Samples)
+		page.clusters = append(page.clusters, ClusterNodeStatsInfo{
+			ClusterID: strings.TrimSpace(cluster.ID), ClusterName: strings.TrimSpace(cluster.Name), Samples: cluster.Samples,
+		})
+	}
+	return page, nil
+}
+
+func fetchNodeStatsPage(ctx context.Context, client *http.Client, endpoint, query string, variables map[string]any, remainingSamples int) (nodeStatsPage, error) {
+	body, _, reqErr := request(ctx, client, endpoint, query, variables, nil, 1)
+	if errors.Is(reqErr, errResponseTooLarge) {
+		return nodeStatsPage{}, ErrIncompleteNodeStats
+	}
+	if reqErr != nil {
+		return nodeStatsPage{}, reqErr
+	}
+	return decodeNodeStatsPage(body, remainingSamples)
+}
+
+func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint, clusterName string, options NodeStatsOptions) ([]ClusterNodeStatsInfo, error) {
+	if ctx == nil || client == nil {
+		return nil, ErrIncompleteNodeStats
+	}
+	query, variables, options, err := prepareNodeStatsQuery(clusterName, options)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
+	defer cancel()
 	var result []ClusterNodeStatsInfo
 	seen := make(map[string]bool)
 	samples := 0
-	pages := 0
-	for {
+	for pages := 0; ; pages++ {
 		if pages >= options.MaxPages {
 			return nil, ErrIncompleteNodeStats
 		}
-		pages++
-		body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
-		if err != nil {
-			if errors.Is(err, errResponseTooLarge) {
-				return nil, ErrIncompleteNodeStats
-			}
-			return nil, err
+		page, pageErr := fetchNodeStatsPage(ctx, client, endpoint, query, variables, options.MaxSamples-samples)
+		if pageErr != nil {
+			return nil, pageErr
 		}
-		var response struct {
-			Data *struct {
-				ClusterConnection *struct {
-					Nodes *[]struct {
-						ID      string      `json:"id"`
-						Name    string      `json:"name"`
-						Samples []NodeStats `json:"clusterNodeStats"`
-					} `json:"nodes"`
-					PageInfo *struct {
-						EndCursor   *string `json:"endCursor"`
-						HasNextPage *bool   `json:"hasNextPage"`
-					} `json:"pageInfo"`
-				} `json:"clusterConnection"`
-			} `json:"data"`
-			Errors []GraphQLError `json:"errors"`
-		}
-		if err := json.Unmarshal(body, &response); err != nil {
-			return nil, fmt.Errorf("parse RSC node statistics response: %w", err)
-		}
-		if len(response.Errors) > 0 {
-			return nil, fmt.Errorf("RSC GraphQL error: %s", response.Errors[0].Message)
-		}
-		if response.Data == nil || response.Data.ClusterConnection == nil {
-			return nil, ErrIncompleteNodeStats
-		}
-		connection := response.Data.ClusterConnection
-		if connection.Nodes == nil || len(*connection.Nodes) > maxPageSize || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {
-			return nil, ErrIncompleteNodeStats
-		}
-		for _, cluster := range *connection.Nodes {
-			if len(cluster.Samples) > options.MaxSamples-samples {
-				return nil, ErrIncompleteNodeStats
-			}
-			samples += len(cluster.Samples)
-			result = append(result, ClusterNodeStatsInfo{
-				ClusterID: strings.TrimSpace(cluster.ID), ClusterName: strings.TrimSpace(cluster.Name), Samples: cluster.Samples,
-			})
-		}
-		if !*connection.PageInfo.HasNextPage {
+		samples += page.sampleCount
+		result = append(result, page.clusters...)
+		if !page.hasNext {
 			break
 		}
-		cursor := connection.PageInfo.EndCursor
-		if cursor == nil || *cursor == "" || len(*cursor) > maxCursorBytes || seen[*cursor] {
+		if page.endCursor == nil || *page.endCursor == "" || len(*page.endCursor) > maxCursorBytes || seen[*page.endCursor] {
 			return nil, errors.New("RSC node statistics pagination did not advance")
 		}
-		seen[*cursor] = true
-		variables["after"] = *cursor
+		seen[*page.endCursor] = true
+		variables["after"] = *page.endCursor
 	}
 	if len(result) == 0 {
 		return nil, fmt.Errorf("%w: RSC node statistics query returned no clusters", ErrIncompleteCluster)

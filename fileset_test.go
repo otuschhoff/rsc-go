@@ -9,11 +9,13 @@ func TestFilterRSCFilesets(t *testing.T) {
 		{ShareType: "NFS", TargetHost: "lif-a", Host: "other-host", Path: "/data", SVM: "svm1", Volume: "data", SLAID: "sla-1", SLAName: "Daily"},
 		{ShareType: "SMB", TargetHost: "lif-b", Path: "/share", SVM: "svm2", Volume: "share", SLAID: "sla-2", SLAName: "Monthly"},
 	}
-	got := FilterFilesets(rows, []string{"nfs"}, "daily", "svm1", []string{"lif-a"}, "data", "/data", false)
+	got := FilterFilesets(rows, FilesetFilters{
+		Types: []string{"nfs"}, SLA: "daily", SVM: "svm1", LIFs: []string{"lif-a"}, Volume: "data", TargetPath: "/data",
+	})
 	if len(got) != 1 || got[0].Volume != "data" {
 		t.Fatalf("combined filters = %#v", got)
 	}
-	if got := FilterFilesets(rows, nil, "sla-2", "", nil, "", "", false); len(got) != 1 || got[0].SLAName != "Monthly" {
+	if got := FilterFilesets(rows, FilesetFilters{SLA: "sla-2"}); len(got) != 1 || got[0].SLAName != "Monthly" {
 		t.Fatalf("SLA ID filter = %#v", got)
 	}
 }
@@ -27,7 +29,7 @@ func TestFilterRSCFilesetsHidesUnknownTypeAndHostByDefault(t *testing.T) {
 		{ShareType: "", TargetHost: "host-only.example.com", Host: "host-only.example.com", Path: "/share", SLAID: "sla-5", SLAName: "SMB_SLA"},
 	}
 
-	defaultFiltered := FilterFilesets(rows, nil, "", "", nil, "", "", false)
+	defaultFiltered := FilterFilesets(rows, FilesetFilters{})
 	if len(defaultFiltered) != 3 {
 		t.Fatalf("expected 3 rows by default, got %d: %#v", len(defaultFiltered), defaultFiltered)
 	}
@@ -37,7 +39,7 @@ func TestFilterRSCFilesetsHidesUnknownTypeAndHostByDefault(t *testing.T) {
 		}
 	}
 
-	allFiltered := FilterFilesets(rows, nil, "", "", nil, "", "", true)
+	allFiltered := FilterFilesets(rows, FilesetFilters{ShowUnknown: true})
 	if len(allFiltered) != 5 {
 		t.Fatalf("expected 5 rows with showUnknown=true, got %d", len(allFiltered))
 	}
@@ -68,10 +70,10 @@ func TestSortRSCFilesetsByTarget(t *testing.T) {
 }
 
 func TestLooksLikeRSCSLAID(t *testing.T) {
-	if !LooksLikeSLAID("D50661A3-B4AC-46C2-AA1A-2E102E9417F7", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
+	if !looksLikeSLAID("D50661A3-B4AC-46C2-AA1A-2E102E9417F7", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
 		t.Fatal("expected matching SLA ID to be recognized")
 	}
-	if LooksLikeSLAID("NFS_DIRECT_ARCHIVE_4d_1y", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
+	if looksLikeSLAID("NFS_DIRECT_ARCHIVE_4d_1y", "d50661a3-b4ac-46c2-aa1a-2e102e9417f7") {
 		t.Fatal("SLA name must not be recognized as an ID")
 	}
 }
