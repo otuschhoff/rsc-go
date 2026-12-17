@@ -765,7 +765,7 @@ explicitly replace the SDK with the nested module at the recorded SDK revision:
 ```go
 require github.com/otuschhoff/rsc-go v0.5.6
 
-replace github.com/rubrikinc/rubrik-polaris-sdk-for-go => github.com/otuschhoff/rsc-go/third_party/rubrik-polaris-sdk-for-go v0.0.0-20261102173521-d9afd9c9fb40
+replace github.com/rubrikinc/rubrik-polaris-sdk-for-go => github.com/otuschhoff/rsc-go/third_party/rubrik-polaris-sdk-for-go v0.0.0-20261217142733-55db7670b73a
 ```
 
 For local sibling development, replace rsc-go with `../rsc-go` and change the
