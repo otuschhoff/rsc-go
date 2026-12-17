@@ -46,7 +46,7 @@ func backupMonitoringFailure(code BackupMonitoringErrorCode, cause error) error 
 	failure := &BackupMonitoringError{Code: code, cause: cause}
 	if requestErr, ok := errors.AsType[*RequestError](cause); ok {
 		failure.StatusCode = requestErr.StatusCode
-		if requestErr.StatusCode == http.StatusUnauthorized || requestErr.StatusCode == http.StatusForbidden {
+		if status := effectiveStatus(requestErr.StatusCode, cause); status == http.StatusUnauthorized || status == http.StatusForbidden {
 			failure.Code = ErrBackupMonitoringDenied
 		}
 	}
@@ -597,7 +597,7 @@ func fetchMonitoringPage(
 	if reqErr != nil {
 		if errors.Is(reqErr, errResponseTooLarge) {
 			*pages++
-			*responseBytes += len(body)
+			*responseBytes += max(len(body), maxResponseBytes+1)
 			return nil, ErrBackupMonitoringLimit, reqErr
 		}
 		return nil, ErrBackupMonitoringRequest, reqErr
@@ -1115,7 +1115,15 @@ func prepareTaskReportReadPlan(ctx context.Context, client *http.Client, endpoin
 	return plan, nil
 }
 
-func (p *taskReportReadPlan) validateRow(source *backupTaskReportWire, seenRows map[string]bool) (BackupTaskReportObservation, bool) {
+type taskReportRowKey struct {
+	clusterID           string
+	workloadID          string
+	rowID               monitoringNullable[int64]
+	reportJobInstanceID monitoringNullable[string]
+	taskType            string
+}
+
+func (p *taskReportReadPlan) validateRow(source *backupTaskReportWire, seenRows map[taskReportRowKey]bool) (BackupTaskReportObservation, bool) {
 	if source == nil {
 		return BackupTaskReportObservation{}, false
 	}
@@ -1134,15 +1142,21 @@ func (p *taskReportReadPlan) validateRow(source *backupTaskReportWire, seenRows 
 		!source.EndTime.known || !source.EndTime.value.After(p.start) || !source.EndTime.value.Before(p.end) {
 		return BackupTaskReportObservation{}, false
 	}
-	rowKey, err := json.Marshal([]any{source.ClusterID, source.WorkloadID, source.RowID, source.ReportJobInstanceID, source.Type})
-	if err != nil || seenRows[string(rowKey)] {
+	rowKey := taskReportRowKey{
+		clusterID:           source.ClusterID,
+		workloadID:          source.WorkloadID,
+		rowID:               source.RowID,
+		reportJobInstanceID: source.ReportJobInstanceID,
+		taskType:            source.Type,
+	}
+	if seenRows[rowKey] {
 		return BackupTaskReportObservation{}, false
 	}
-	seenRows[string(rowKey)] = true
+	seenRows[rowKey] = true
 	return BackupTaskReportObservation{source: *source, collectedAt: time.Now().UTC()}, true
 }
 
-func (p *taskReportReadPlan) appendTaskReportPage(read *BackupTaskReportRead, nodes []*backupTaskReportWire, seenRows map[string]bool) BackupMonitoringErrorCode {
+func (p *taskReportReadPlan) appendTaskReportPage(read *BackupTaskReportRead, nodes []*backupTaskReportWire, seenRows map[taskReportRowKey]bool) BackupMonitoringErrorCode {
 	for _, source := range nodes {
 		observation, valid := p.validateRow(source, seenRows)
 		if !valid {
@@ -1189,7 +1203,7 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupTaskReportObservation, 0)
 	var after *string
-	seenCursors, seenRows := make(map[string]bool), make(map[string]bool)
+	seenCursors, seenRows := make(map[string]bool), make(map[taskReportRowKey]bool)
 	for {
 		body, failCode, reqErr := fetchMonitoringPage(ctx, client, endpoint, query,
 			map[string]any{"first": plan.limits.PageSize, "after": after, "filter": plan.filters},

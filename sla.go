@@ -162,7 +162,6 @@ func FetchSLADetail(ctx context.Context, client *http.Client, endpoint, id strin
 		Data struct {
 			SLADomain *SLADetail `json:"slaDomain"`
 		} `json:"data"`
-		Errors []GraphQLError `json:"errors"`
 	}
 	if _, _, err := request(ctx, client, endpoint, query, map[string]any{"id": id}, &response, slaRetryAttempts); err != nil {
 		return SLADetail{}, err

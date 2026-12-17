@@ -2,12 +2,12 @@ package rsc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
-	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -299,11 +299,11 @@ func applyClusterHealthConfig(cfg *ClusterConfig, h HealthInfo) {
 			DiskType:   d.DiskType,
 		})
 	}
-	sort.Slice(cfg.Disks, func(i, j int) bool {
-		if cfg.Disks[i].NodeID != cfg.Disks[j].NodeID {
-			return cfg.Disks[i].NodeID < cfg.Disks[j].NodeID
+	slices.SortFunc(cfg.Disks, func(a, b ClusterDiskConfig) int {
+		if c := cmp.Compare(a.NodeID, b.NodeID); c != 0 {
+			return c
 		}
-		return cfg.Disks[i].Path < cfg.Disks[j].Path
+		return cmp.Compare(a.Path, b.Path)
 	})
 }
 
@@ -389,9 +389,9 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 		IsDefault:         detail.IsDefault,
 		RetentionLocked:   detail.IsRetentionLocked,
 		RetentionLockMode: detail.RetentionLockMode,
-		ObjectTypes:       append([]string(nil), detail.ObjectTypes...),
+		ObjectTypes:       slices.Clone(detail.ObjectTypes),
 	}
-	sort.Strings(cfg.ObjectTypes)
+	slices.Sort(cfg.ObjectTypes)
 
 	sched := ConvertSLASnapshotSchedule(detail.SnapshotSchedule)
 	if sched != nil {
@@ -406,8 +406,8 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 		if spec.LocationName == "" && spec.Threshold == 0 && spec.Storage.Name == "" {
 			continue
 		}
-		freqs := append([]string{}, spec.Frequencies...)
-		sort.Strings(freqs)
+		freqs := slices.Clone(spec.Frequencies)
+		slices.Sort(freqs)
 		cfg.ArchivalSpecs = append(cfg.ArchivalSpecs, SLAArchivalSpecConfig{
 			LocationName:     spec.LocationName,
 			Threshold:        spec.Threshold,
@@ -419,8 +419,8 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 			InstantTiering:   spec.Tier.InstantTiering,
 		})
 	}
-	sort.Slice(cfg.ArchivalSpecs, func(i, j int) bool {
-		return cfg.ArchivalSpecs[i].LocationName < cfg.ArchivalSpecs[j].LocationName
+	slices.SortFunc(cfg.ArchivalSpecs, func(a, b SLAArchivalSpecConfig) int {
+		return cmp.Compare(a.LocationName, b.LocationName)
 	})
 
 	for _, rep := range detail.ReplicationSpecs {
@@ -433,8 +433,8 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 			AzureRegion:   rep.AzureTarget.Region,
 		})
 	}
-	sort.Slice(cfg.ReplicationSpecs, func(i, j int) bool {
-		return cfg.ReplicationSpecs[i].ClusterName < cfg.ReplicationSpecs[j].ClusterName
+	slices.SortFunc(cfg.ReplicationSpecs, func(a, b SLAReplicationConfig) int {
+		return cmp.Compare(a.ClusterName, b.ClusterName)
 	})
 
 	for _, a := range assignments {
@@ -519,8 +519,8 @@ func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) (FilesetTem
 	if node.Descendants.PageInfo.HasNextPage {
 		return FilesetTemplateConfig{}, fmt.Errorf("RSC fileset template %q descendant inventory is truncated", node.Name)
 	}
-	includes := append([]string{}, node.Includes...)
-	sort.Strings(includes)
+	includes := slices.Clone(node.Includes)
+	slices.Sort(includes)
 	t := FilesetTemplateConfig{
 		Name:          node.Name,
 		ShareType:     node.ShareType,
@@ -538,7 +538,7 @@ func convertDetailedFilesetTemplate(node detailedFilesetTemplateGQL) (FilesetTem
 				paths = append(paths, p.Name)
 			}
 		}
-		sort.Strings(paths)
+		slices.Sort(paths)
 		t.Instances = append(t.Instances, FilesetInstanceConfig{
 			Name:          d.Name,
 			Cluster:       d.Cluster.Name,

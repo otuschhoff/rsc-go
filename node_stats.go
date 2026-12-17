@@ -2,7 +2,6 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -115,7 +114,7 @@ type nodeStatsPage struct {
 	endCursor   *string
 }
 
-func decodeNodeStatsPage(body []byte, remainingSamples int) (nodeStatsPage, error) {
+func fetchNodeStatsPage(ctx context.Context, client *http.Client, endpoint, query string, variables map[string]any, remainingSamples int) (nodeStatsPage, error) {
 	var response struct {
 		Data *struct {
 			ClusterConnection *struct {
@@ -130,13 +129,13 @@ func decodeNodeStatsPage(body []byte, remainingSamples int) (nodeStatsPage, erro
 				} `json:"pageInfo"`
 			} `json:"clusterConnection"`
 		} `json:"data"`
-		Errors []GraphQLError `json:"errors"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nodeStatsPage{}, fmt.Errorf("parse RSC node statistics response: %w", err)
+	_, _, reqErr := request(ctx, client, endpoint, query, variables, &response, 1)
+	if errors.Is(reqErr, errResponseTooLarge) {
+		return nodeStatsPage{}, ErrIncompleteNodeStats
 	}
-	if len(response.Errors) > 0 {
-		return nodeStatsPage{}, fmt.Errorf("RSC GraphQL error: %s", response.Errors[0].Message)
+	if reqErr != nil {
+		return nodeStatsPage{}, reqErr
 	}
 	if response.Data == nil || response.Data.ClusterConnection == nil {
 		return nodeStatsPage{}, ErrIncompleteNodeStats
@@ -160,17 +159,6 @@ func decodeNodeStatsPage(body []byte, remainingSamples int) (nodeStatsPage, erro
 		})
 	}
 	return page, nil
-}
-
-func fetchNodeStatsPage(ctx context.Context, client *http.Client, endpoint, query string, variables map[string]any, remainingSamples int) (nodeStatsPage, error) {
-	body, _, reqErr := request(ctx, client, endpoint, query, variables, nil, 1)
-	if errors.Is(reqErr, errResponseTooLarge) {
-		return nodeStatsPage{}, ErrIncompleteNodeStats
-	}
-	if reqErr != nil {
-		return nodeStatsPage{}, reqErr
-	}
-	return decodeNodeStatsPage(body, remainingSamples)
 }
 
 func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint, clusterName string, options NodeStatsOptions) ([]ClusterNodeStatsInfo, error) {

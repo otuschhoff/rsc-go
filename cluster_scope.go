@@ -2,9 +2,7 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"regexp"
@@ -76,6 +74,9 @@ func ClassifyError(err error) ErrorKind {
 	if requestErr, ok := errors.AsType[*RequestError](err); ok {
 		return classifyRequestError(requestErr, err)
 	}
+	if status := effectiveStatus(0, err); status != 0 {
+		return classifyStatusCode(status)
+	}
 	if _, isNet := errors.AsType[net.Error](err); isNet {
 		return ErrorKindTransient
 	}
@@ -93,15 +94,21 @@ func isInvalidScopeError(err error) bool {
 		errors.Is(err, ErrBackupMonitoringLimit)
 }
 
-func classifyRequestError(requestErr *RequestError, err error) ErrorKind {
+func classifyStatusCode(status int) ErrorKind {
 	switch {
-	case requestErr.StatusCode == http.StatusUnauthorized || requestErr.StatusCode == http.StatusForbidden:
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return ErrorKindDenied
-	case requestErr.StatusCode == http.StatusTooManyRequests ||
-		(requestErr.StatusCode >= http.StatusInternalServerError && requestErr.StatusCode < 600):
+	case status == http.StatusTooManyRequests ||
+		(status >= http.StatusInternalServerError && status < 600):
 		return ErrorKindTransient
-	case requestErr.StatusCode != 0:
+	default:
 		return ErrorKindPermanent
+	}
+}
+
+func classifyRequestError(requestErr *RequestError, err error) ErrorKind {
+	if status := effectiveStatus(requestErr.StatusCode, err); status != 0 {
+		return classifyStatusCode(status)
 	}
 	if _, isNet := errors.AsType[net.Error](err); isNet {
 		return ErrorKindTransient
@@ -161,9 +168,6 @@ func FetchClusterVisibility(ctx context.Context, client *http.Client, endpoint s
 	var gqlResp GraphQLResponse
 	if _, _, err := request(ctx, client, endpoint, query, nil, &gqlResp, 1); err != nil {
 		return 0, err
-	}
-	if len(gqlResp.Errors) > 0 {
-		return 0, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 	}
 	nodes := gqlResp.Data.ClusterConnection.Nodes
 	if len(nodes) == 0 || len(nodes) > maxClusters || gqlResp.Data.ClusterConnection.PageInfo.HasNextPage {
@@ -287,19 +291,11 @@ func FetchTypeIntrospection(ctx context.Context, client *http.Client, endpoint s
 		builder.WriteString(introspectTypeSelection)
 	}
 	builder.WriteString(" }")
-	body, _, err := request(ctx, client, endpoint, builder.String(), nil, nil, 1)
-	if err != nil {
-		return nil, err
-	}
 	var response struct {
-		Data   map[string]any `json:"data"`
-		Errors []GraphQLError `json:"errors"`
+		Data map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, fmt.Errorf("parse RSC type introspection response: %w", err)
-	}
-	if len(response.Errors) > 0 {
-		return nil, fmt.Errorf("RSC GraphQL error: %s", response.Errors[0].Message)
+	if _, _, err := request(ctx, client, endpoint, builder.String(), nil, &response, 1); err != nil {
+		return nil, err
 	}
 	if response.Data == nil {
 		return nil, ErrInvalidIntrospection

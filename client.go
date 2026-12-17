@@ -66,6 +66,15 @@ type RequestError struct {
 func (err *RequestError) Error() string { return "RSC GraphQL request: " + err.Err.Error() }
 func (err *RequestError) Unwrap() error { return err.Err }
 
+func effectiveStatus(statusCode int, err error) int {
+	if statusCode == 0 || statusCode == http.StatusOK {
+		if gqlErr, ok := errors.AsType[graphql.GQLError](err); ok && gqlErr.Code() != 0 {
+			return gqlErr.Code()
+		}
+	}
+	return statusCode
+}
+
 // CheckCredentials validates authentication with a minimal read-only query.
 func CheckCredentials(ctx context.Context, client *http.Client, endpoint string) error {
 	const query = `query OpsctlCredentialCheck { clusterConnection(first: 1) { nodes { id } } }`
@@ -73,11 +82,14 @@ func CheckCredentials(ctx context.Context, client *http.Client, endpoint string)
 	if err == nil {
 		return nil
 	}
-	if responseErr, ok := errors.AsType[*RequestError](err); ok &&
-		(responseErr.StatusCode == http.StatusUnauthorized || responseErr.StatusCode == http.StatusForbidden) {
+	status := effectiveStatus(0, err)
+	if responseErr, ok := errors.AsType[*RequestError](err); ok {
+		status = effectiveStatus(responseErr.StatusCode, err)
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		return fmt.Errorf("RSC authentication failed: %w", err)
 	}
-	if _, ok := errors.AsType[graphql.GQLError](err); ok {
+	if _, ok := errors.AsType[graphql.GQLError](err); ok && !isRetryableStatus(status) {
 		return fmt.Errorf("RSC authentication failed: %w", err)
 	}
 	return fmt.Errorf("RSC connection attempt failed: %w", err)
@@ -257,6 +269,14 @@ func logEvent(ctx context.Context, level slog.Level, msg string, attrs ...slog.A
 type boundedBody struct {
 	io.Reader
 	io.Closer
+	bytesRead *int
+}
+
+func (b boundedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	*b.bytesRead += n
+	//nolint:wrapcheck // io.Reader contract requires returning io.EOF unwrapped
+	return n, err
 }
 
 func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label string) (*string, bool, error) {
@@ -301,6 +321,7 @@ type observedTransport struct {
 	header    http.Header
 	err       error
 	userAgent string
+	bytesRead int
 }
 
 func (transport *observedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -314,7 +335,11 @@ func (transport *observedTransport) RoundTrip(req *http.Request) (*http.Response
 		transport.status = response.StatusCode
 		transport.header = response.Header
 		if response.Body != nil {
-			response.Body = boundedBody{Reader: io.LimitReader(response.Body, maxResponseBytes+1), Closer: response.Body}
+			response.Body = boundedBody{
+				Reader:    io.LimitReader(response.Body, maxResponseBytes+1),
+				Closer:    response.Body,
+				bytesRead: &transport.bytesRead,
+			}
 		}
 	}
 	return response, err
@@ -336,7 +361,10 @@ func requestAttempt(ctx context.Context, httpClient *http.Client, endpoint, quer
 		return nil, nil, false, fmt.Errorf("initialize RSC GraphQL client: %w", err)
 	}
 	body, reqErr := sdk.RequestWithoutRetry(ctx, query, variables)
-	if reqErr == nil && len(body) > maxResponseBytes {
+	if reqErr != nil && ctx.Err() != nil {
+		return nil, observed.header, false, ctx.Err()
+	}
+	if observed.bytesRead > maxResponseBytes || len(body) > maxResponseBytes {
 		return body, observed.header, false, errResponseTooLarge
 	}
 	if reqErr == nil {
@@ -347,14 +375,11 @@ func requestAttempt(ctx context.Context, httpClient *http.Client, endpoint, quer
 		}
 		return body, observed.header, false, nil
 	}
-	if ctx.Err() != nil {
-		return nil, observed.header, false, ctx.Err()
-	}
 	if observed.err != nil {
 		reqErr = observed.err
 	}
 	lastErr := &RequestError{StatusCode: observed.status, Err: reqErr}
-	retryable := observed.err != nil || isRetryableStatus(observed.status)
+	retryable := observed.err != nil || isRetryableStatus(effectiveStatus(observed.status, reqErr))
 	return nil, observed.header, retryable, lastErr
 }
 

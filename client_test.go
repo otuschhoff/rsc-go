@@ -455,3 +455,59 @@ func TestRetryDelayHonorsRetryAfterAndBoundsJitter(t *testing.T) {
 		}
 	}
 }
+
+func TestMidJSONOversizeCapAndGraphQLExtensionCodes(t *testing.T) {
+	midJSONServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"clusterConnection":{"nodes":[{"id":"c1","name":"`+strings.Repeat("x", maxResponseBytes)+`"}]}}}`)
+	}))
+	defer midJSONServer.Close()
+
+	if _, err := FetchClusterInfosForCluster(t.Context(), midJSONServer.Client(), midJSONServer.URL, ""); !errors.Is(err, errResponseTooLarge) {
+		t.Fatalf("mid-JSON >4MiB error = %v, want errResponseTooLarge", err)
+	}
+	monRead, monErr := ReadActiveBackupActivityObservations(t.Context(), midJSONServer.Client(), midJSONServer.URL, BackupActiveActivityReadOptions{
+		Scope:    BackupActivityScope{ClusterIDs: []string{"11111111-1111-1111-1111-111111111111"}},
+		Statuses: ActiveBackupStatusFilters(),
+		Limits:   BackupActivityReadLimits{PageSize: 10, MaxPages: 2, MaxResults: 10, MaxDuration: 5 * time.Second},
+	})
+	if !errors.Is(monErr, ErrBackupMonitoringLimit) || monRead.ResponseBytes <= maxResponseBytes {
+		t.Fatalf("mid-JSON monitoring error = %v (bytes=%d), want ErrBackupMonitoringLimit (>4MiB)", monErr, monRead.ResponseBytes)
+	}
+
+	var gqlCode atomic.Int32
+	var gqlCalls atomic.Int32
+	gqlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gqlCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"errors":[{"message":"fixture gql failure","extensions":{"code":%d}}]}`, gqlCode.Load())
+	}))
+	defer gqlServer.Close()
+
+	gqlCode.Store(http.StatusForbidden)
+	_, _, deniedErr := request(t.Context(), gqlServer.Client(), gqlServer.URL, "query Check { ok }", nil, nil, slaRetryAttempts)
+	if ClassifyError(deniedErr) != ErrorKindDenied || gqlCalls.Load() != 1 {
+		t.Fatalf("HTTP-200 GQL 403 kind=%q calls=%d, want denied/1", ClassifyError(deniedErr), gqlCalls.Load())
+	}
+	if credErr := CheckCredentials(t.Context(), gqlServer.Client(), gqlServer.URL); credErr == nil || !strings.HasPrefix(credErr.Error(), "RSC authentication failed:") {
+		t.Fatalf("CheckCredentials(GQL 403) = %v, want authentication failed", credErr)
+	}
+	if _, err := ReadActiveBackupActivityObservations(t.Context(), gqlServer.Client(), gqlServer.URL, BackupActiveActivityReadOptions{
+		Scope:    BackupActivityScope{ClusterIDs: []string{"11111111-1111-1111-1111-111111111111"}},
+		Statuses: ActiveBackupStatusFilters(),
+		Limits:   BackupActivityReadLimits{PageSize: 10, MaxPages: 2, MaxResults: 10, MaxDuration: 5 * time.Second},
+	}); !errors.Is(err, ErrBackupMonitoringDenied) {
+		t.Fatalf("monitoring GQL 403 = %v, want ErrBackupMonitoringDenied", err)
+	}
+
+	gqlCalls.Store(0)
+	gqlCode.Store(http.StatusServiceUnavailable)
+	_, _, transientErr := request(t.Context(), gqlServer.Client(), gqlServer.URL, "query Check { ok }", nil, nil, slaRetryAttempts)
+	var reqErr *RequestError
+	if !errors.As(transientErr, &reqErr) || reqErr.StatusCode != http.StatusOK || ClassifyError(transientErr) != ErrorKindTransient || gqlCalls.Load() != slaRetryAttempts {
+		t.Fatalf("HTTP-200 GQL 503 err=%v status=%d kind=%q calls=%d", transientErr, reqErr.StatusCode, ClassifyError(transientErr), gqlCalls.Load())
+	}
+	if credErr := CheckCredentials(t.Context(), gqlServer.Client(), gqlServer.URL); credErr == nil || !strings.HasPrefix(credErr.Error(), "RSC connection attempt failed:") {
+		t.Fatalf("CheckCredentials(GQL 503) = %v, want connection attempt failed", credErr)
+	}
+}

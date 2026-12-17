@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.6 - 2026-12-17
+
+- Track bytes read in `boundedBody` / `observedTransport` so > 4 MiB responses truncated mid-JSON reliably return `errResponseTooLarge` (and `ErrBackupMonitoringLimit` with accurate byte accounting) instead of a JSON parse error.
+- Honor HTTP-200 GraphQL `extensions.code` (`graphql.GQLError.Code()`) across `requestAttempt`, `CheckCredentials`, `ClassifyError`, and `backupMonitoringFailure` while preserving `RequestError.StatusCode` as the HTTP status code.
+- Replace per-row `json.Marshal` deduplication keys in `ReadProtectionTaskReports` with zero-allocation comparable `taskReportRowKey` map keys.
+- Pass typed response targets directly to `request(...)` in `FetchSLAPolicies`, `FetchTypeIntrospection`, and `fetchNodeStatsPage` (inlining single-caller `decodeNodeStatsPage`), remove unreachable post-SDK GraphQL `Errors` checks, and replace `sort.Slice`/`sort.Strings` with `slices.SortFunc`/`slices.Sort`/`slices.Clone` in `get_cfg.go`.
+
 ## v0.6.5 - 2026-12-17
 
 - Bound `FetchClusterVisibility` to a single `clusterConnection(first: 100)` page and fail closed with `ErrIncompleteCluster` when `hasNextPage` is true, `len(nodes)` is outside `1..maxClusters`, or any returned cluster ID is invalid.

@@ -2,7 +2,6 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -227,9 +226,6 @@ func FetchClusterInfosForCluster(ctx context.Context, client *http.Client, endpo
 		if err != nil {
 			return nil, err
 		}
-		if len(gqlResp.Errors) > 0 {
-			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
-		}
 
 		apiVersion := ExtractAPIVersion(headers, gqlResp.Extensions)
 		for _, node := range gqlResp.Data.ClusterConnection.Nodes {
@@ -310,11 +306,6 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 		if pages >= maxBoundedPages {
 			return nil, errors.New("RSC SLA policy pagination exceeded page limit")
 		}
-		body, _, err := request(ctx, client, endpoint, query, map[string]any{"after": cursor}, nil, 1)
-		if err != nil {
-			return nil, err
-		}
-
 		var gqlResp struct {
 			Data struct {
 				SLADomains struct {
@@ -325,13 +316,9 @@ func FetchSLAPolicies(ctx context.Context, client *http.Client, endpoint string)
 					} `json:"pageInfo"`
 				} `json:"slaDomains"`
 			} `json:"data"`
-			Errors []GraphQLError `json:"errors"`
 		}
-		if unmarshalErr := json.Unmarshal(body, &gqlResp); unmarshalErr != nil {
-			return nil, fmt.Errorf("parse RSC SLA response: %w", unmarshalErr)
-		}
-		if len(gqlResp.Errors) > 0 {
-			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": cursor}, &gqlResp, 1); err != nil {
+			return nil, err
 		}
 
 		for _, node := range gqlResp.Data.SLADomains.Nodes {
@@ -543,7 +530,6 @@ type dfGQLResponse struct {
 			} `json:"entitlements"`
 		} `json:"rcvAccountEntitlement"`
 	} `json:"data"`
-	Errors []GraphQLError `json:"errors"`
 }
 
 func appendDFPage(dst []DFInfo, gqlResp *dfGQLResponse) []DFInfo {
@@ -580,9 +566,6 @@ func FetchDFsForCluster(ctx context.Context, client *http.Client, endpoint strin
 		var gqlResp dfGQLResponse
 		if _, _, err := request(ctx, client, endpoint, query, variables, &gqlResp, 1); err != nil {
 			return nil, err
-		}
-		if len(gqlResp.Errors) > 0 {
-			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 		}
 		dfs = appendDFPage(dfs, &gqlResp)
 		pageInfo := gqlResp.Data.ClusterConnection.PageInfo
@@ -743,13 +726,9 @@ func FetchHealthsForCluster(ctx context.Context, client *http.Client, endpoint s
 					} `json:"pageInfo"`
 				} `json:"clusterConnection"`
 			} `json:"data"`
-			Errors []GraphQLError `json:"errors"`
 		}
 		if _, _, err := request(ctx, client, endpoint, query, variables, &gqlResp, 1); err != nil {
 			return nil, err
-		}
-		if len(gqlResp.Errors) > 0 {
-			return nil, fmt.Errorf("RSC GraphQL error: %s", gqlResp.Errors[0].Message)
 		}
 		var err error
 		healths, err = appendClusterHealthNodes(healths, gqlResp.Data.ClusterConnection.Nodes)
