@@ -435,20 +435,20 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 		(window.Field != BackupActivityUpdatedTime && window.Field != BackupActivityStartTime)
 	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(workloads)+len(clusters) == 0 ||
 		(!active && invalidWindow) || (active && len(options.Statuses) == 0) || !monitoringLimitsValid(limits) {
-		return fail(ErrBackupMonitoringOptions, nil)
+		return fail(ErrBackupMonitoringOptions, errors.New("invalid scope, window, or read limits"))
 	}
 	statuses := make(map[string]bool)
 	for _, status := range options.Statuses {
 		if active && status != "RUNNING" && status != "QUEUED" && status != "CANCELING" {
-			return fail(ErrBackupMonitoringOptions, nil)
+			return fail(ErrBackupMonitoringOptions, errors.New("active read requires RUNNING, QUEUED, or CANCELING status"))
 		}
 		switch status {
 		case "RUNNING", "QUEUED", "SUCCESS", "FAILURE", "CANCELED", "CANCELING", "INFO", "WARNING", "TASK_SUCCESS", "TASK_FAILURE", "PARTIAL_SUCCESS", "UNKNOWN_EVENT_STATUS":
 		default:
-			return fail(ErrBackupMonitoringOptions, nil)
+			return fail(ErrBackupMonitoringOptions, errors.New("unsupported event status filter"))
 		}
 		if statuses[status] {
-			return fail(ErrBackupMonitoringOptions, nil)
+			return fail(ErrBackupMonitoringOptions, errors.New("duplicate event status filter"))
 		}
 		statuses[status] = true
 	}
@@ -482,7 +482,6 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 	}`
 	ctx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
 	defer cancel()
-	bound := boundedHTTPClient(client)
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupActivityObservation, 0)
 	var after *string
@@ -491,15 +490,17 @@ func readBackupActivityObservations(ctx context.Context, client *http.Client, en
 		if read.Pages >= limits.MaxPages {
 			return fail(ErrBackupMonitoringLimit, nil)
 		}
-		body, _, err := request(ctx, bound, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filters": filters}, nil, 1)
+		body, _, err := request(ctx, client, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filters": filters}, nil, 1)
 		if err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				read.Pages++
+				read.ResponseBytes += len(body)
+				return fail(ErrBackupMonitoringLimit, err)
+			}
 			return fail(ErrBackupMonitoringRequest, err)
 		}
 		read.Pages++
 		read.ResponseBytes += len(body)
-		if len(body) > maxResponseBytes {
-			return fail(ErrBackupMonitoringLimit, nil)
-		}
 		if !utf8.Valid(body) {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
@@ -670,28 +671,28 @@ func ReadKnownBackupTaskchains(ctx context.Context, client *http.Client, endpoin
 	ids, _, valid := monitoringScopeIDs(options.TaskchainIDs)
 	if ctx == nil || client == nil || !valid || len(ids) == 0 || options.MaxRequests < 1 || options.MaxRequests > maxBoundedPages ||
 		len(ids) > options.MaxRequests || options.MaxDuration <= 0 || options.MaxDuration > maxReadDuration {
-		return fail(ErrBackupMonitoringOptions, nil)
+		return fail(ErrBackupMonitoringOptions, errors.New("invalid taskchain IDs or request limits"))
 	}
 	if err := ValidateEndpoint(endpoint); err != nil {
 		return fail(ErrBackupMonitoringOptions, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, options.MaxDuration)
 	defer cancel()
-	bound := boundedHTTPClient(client)
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupTaskchainObservation, 0, len(ids))
 	const query = `query RSCKnownBackupTaskchain($id: String!) {
 		taskchain(taskchainId: $id) { taskchainUuid state parentTaskchainId jobType startTime endTime progressedAt currentTaskExecutionAttempts }
 	}`
 	for _, id := range ids {
-		body, _, err := request(ctx, bound, endpoint, query, map[string]any{"id": id}, nil, 1)
+		body, _, err := request(ctx, client, endpoint, query, map[string]any{"id": id}, nil, 1)
 		if err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				read.Requests++
+				return fail(ErrBackupMonitoringLimit, err)
+			}
 			return fail(ErrBackupMonitoringRequest, err)
 		}
 		read.Requests++
-		if len(body) > maxResponseBytes {
-			return fail(ErrBackupMonitoringLimit, nil)
-		}
 		if !utf8.Valid(body) {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}
@@ -936,7 +937,7 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 	if ctx == nil || client == nil || !validWorkloads || !validClusters || len(clusters) == 0 || !validStatuses || !validTypes ||
 		options.Start.IsZero() || options.End.IsZero() || !options.Start.Before(options.End) || startOffset != 0 || endOffset != 0 ||
 		options.Start.Year() < 0 || options.End.Year() > 9999 || !monitoringLimitsValid(limits) {
-		return fail(ErrBackupMonitoringOptions, nil)
+		return fail(ErrBackupMonitoringOptions, errors.New("invalid scope, selection, window, or read limits"))
 	}
 	if err := ValidateEndpoint(endpoint); err != nil {
 		return fail(ErrBackupMonitoringOptions, err)
@@ -954,7 +955,6 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 	}`
 	ctx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
 	defer cancel()
-	bound := boundedHTTPClient(client)
 	read.CollectionStartedAt = time.Now().UTC()
 	read.Observations = make([]BackupTaskReportObservation, 0)
 	var after *string
@@ -963,15 +963,17 @@ func ReadProtectionTaskReports(ctx context.Context, client *http.Client, endpoin
 		if read.Pages >= limits.MaxPages {
 			return fail(ErrBackupMonitoringLimit, nil)
 		}
-		body, _, err := request(ctx, bound, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filter": filters}, nil, 1)
+		body, _, err := request(ctx, client, endpoint, query, map[string]any{"first": limits.PageSize, "after": after, "filter": filters}, nil, 1)
 		if err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				read.Pages++
+				read.ResponseBytes += len(body)
+				return fail(ErrBackupMonitoringLimit, err)
+			}
 			return fail(ErrBackupMonitoringRequest, err)
 		}
 		read.Pages++
 		read.ResponseBytes += len(body)
-		if len(body) > maxResponseBytes {
-			return fail(ErrBackupMonitoringLimit, nil)
-		}
 		if !utf8.Valid(body) {
 			return fail(ErrBackupMonitoringIncomplete, nil)
 		}

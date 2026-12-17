@@ -43,6 +43,7 @@ var allAwsCloudAccountsWithFeaturesQuery = `query SdkGolangAllAwsCloudAccountsWi
       nativeId
       message
       accountName
+      serviceType
     }
     featureDetails {
       feature
@@ -82,8 +83,9 @@ var allAwsLatestPermissionsByPermissionsGroupQuery = `query SdkGolangAllAwsLates
 }`
 
 // allAwsPermissionPolicies GraphQL query
-var allAwsPermissionPoliciesQuery = `query SdkGolangAllAwsPermissionPolicies($cloudType: AwsCloudType!, $features: [CloudAccountFeature!], $featuresWithPG: [FeatureWithPermissionsGroups!], $ec2RecoveryRolePath: String) {
+var allAwsPermissionPoliciesQuery = `query SdkGolangAllAwsPermissionPolicies($cloudType: AwsCloudType!, $features: [CloudAccountFeature!], $featuresWithPG: [FeatureWithPermissionsGroups!], $ec2RecoveryRolePath: String, $awsNativeId: String) {
     result: allAwsPermissionPolicies(input: {
+        awsNativeId: $awsNativeId,
         cloudType: $cloudType,
         features: $features,
         featuresWithPermissionsGroups: $featuresWithPG,
@@ -123,6 +125,7 @@ var awsCloudAccountWithFeaturesQuery = `query SdkGolangAwsCloudAccountWithFeatur
             nativeId
             message
             accountName
+            serviceType
         }
         featureDetails {
             feature

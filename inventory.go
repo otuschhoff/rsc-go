@@ -68,7 +68,6 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 	if _, exists := ctx.Deadline(); !exists {
 		return nil, ErrIncompleteInventory
 	}
-	bound := boundedHTTPClient(httpClient)
 	const queryTemplate = `query RscFilesetInventory($after: String) { filesetTemplates(hostRoot: %s, first: 100, after: $after) { nodes { id descendantConnection(first: 100) { nodes { id cluster { id } effectiveSlaDomain { id } } pageInfo { hasNextPage } } } pageInfo { endCursor hasNextPage } } }`
 	objects := make([]FilesetInventoryObject, 0)
 	seenObjects, seenTemplates := make(map[string]bool), make(map[string]bool)
@@ -87,11 +86,14 @@ func FetchFilesetInventory(ctx context.Context, httpClient *http.Client, endpoin
 					Filesets *inventoryConnection[inventoryTemplate] `json:"filesetTemplates"`
 				} `json:"data"`
 			}
-			body, _, err := request(ctx, bound, endpoint, query, map[string]any{"after": after}, &response, 1)
+			_, _, err := request(ctx, httpClient, endpoint, query, map[string]any{"after": after}, &response, 1)
 			if err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return nil, ErrIncompleteInventory
+				}
 				return nil, err
 			}
-			if len(body) > maxResponseBytes || response.Data == nil || !inventoryComplete(response.Data.Filesets, maxPageSize) {
+			if response.Data == nil || !inventoryComplete(response.Data.Filesets, maxPageSize) {
 				return nil, ErrIncompleteInventory
 			}
 			connection := response.Data.Filesets

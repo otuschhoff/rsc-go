@@ -1,15 +1,15 @@
 package rsc
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -700,11 +700,7 @@ func MatchActivityToSnapshot(snap SnapshotRow, act ActivitySeriesGQLNode) bool {
 }
 
 func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoint, workloadID string) ([]SnapshotGQLNode, error) {
-	encodedWorkloadID, err := json.Marshal(workloadID)
-	if err != nil {
-		return nil, fmt.Errorf("marshal RSC workload ID: %w", err)
-	}
-	query := fmt.Sprintf(`query OpsctlSnapshotsForWorkload($after: String) { snapshotOfASnappableConnection(first: 100, after: $after, workloadId: %s) { nodes { __typename id date expirationDate isOnDemand: isOnDemandSnapshot ... on CdmSnapshot { cloudState slaDomain { id name } localLocations { id name clusterUuid type isActive } archivalLocations { id name clusterUuid type isActive } replicationLocations { id name clusterUuid type isActive } } } pageInfo { endCursor hasNextPage } } }`, string(encodedWorkloadID))
+	const query = `query OpsctlSnapshotsForWorkload($workloadID: String!, $after: String) { snapshotOfASnappableConnection(first: 100, after: $after, workloadId: $workloadID) { nodes { __typename id date expirationDate isOnDemand: isOnDemandSnapshot ... on CdmSnapshot { cloudState slaDomain { id name } localLocations { id name clusterUuid type isActive } archivalLocations { id name clusterUuid type isActive } replicationLocations { id name clusterUuid type isActive } } } pageInfo { endCursor hasNextPage } } }`
 	snapshots := make([]SnapshotGQLNode, 0)
 	var after *string
 	seen := make(map[string]bool)
@@ -723,7 +719,7 @@ func FetchSnapshotsForWorkload(ctx context.Context, client *http.Client, endpoin
 				} `json:"snapshotOfASnappableConnection"`
 			} `json:"data"`
 		}
-		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"workloadID": workloadID, "after": after}, &response, slaRetryAttempts); err != nil {
 			return nil, err
 		}
 		if response.Data.Snapshots == nil || response.Data.Snapshots.Nodes == nil || response.Data.Snapshots.PageInfo == nil || response.Data.Snapshots.PageInfo.HasNextPage == nil {
@@ -1178,14 +1174,16 @@ func FilterSnapshots(
 }
 
 func SortSnapshots(rows []SnapshotRow) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		pathI, pathJ := strings.ToLower(strings.TrimSpace(rows[i].Path)), strings.ToLower(strings.TrimSpace(rows[j].Path))
-		if pathI != pathJ {
-			return pathI < pathJ
+	slices.SortStableFunc(rows, func(a, b SnapshotRow) int {
+		if pathCmp := compareFold(strings.TrimSpace(a.Path), strings.TrimSpace(b.Path)); pathCmp != 0 {
+			return pathCmp
 		}
-		if !rows[i].Date.Equal(rows[j].Date) {
-			return rows[i].Date.After(rows[j].Date)
+		if !a.Date.Equal(b.Date) {
+			if a.Date.After(b.Date) {
+				return -1
+			}
+			return 1
 		}
-		return rows[i].ID < rows[j].ID
+		return cmp.Compare(a.ID, b.ID)
 	})
 }

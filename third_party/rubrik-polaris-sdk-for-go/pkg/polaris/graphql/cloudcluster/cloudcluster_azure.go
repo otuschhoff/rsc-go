@@ -45,7 +45,37 @@ const (
 	AzureInstanceTypeStandardD16ASV5 AzureCCESSupportedInstanceType = "STANDARD_D16AS_V5"
 	AzureInstanceTypeStandardD32ASV5 AzureCCESSupportedInstanceType = "STANDARD_D32AS_V5"
 	AzureInstanceTypeStandardE16ASV5 AzureCCESSupportedInstanceType = "STANDARD_E16AS_V5"
+	AzureInstanceTypeStandardD8SV6   AzureCCESSupportedInstanceType = "STANDARD_D8S_V6"
+	AzureInstanceTypeStandardD16SV6  AzureCCESSupportedInstanceType = "STANDARD_D16S_V6"
+	AzureInstanceTypeStandardE16SV6  AzureCCESSupportedInstanceType = "STANDARD_E16S_V6"
+	AzureInstanceTypeStandardD8ASV6  AzureCCESSupportedInstanceType = "STANDARD_D8AS_V6"
+	AzureInstanceTypeStandardD16ASV6 AzureCCESSupportedInstanceType = "STANDARD_D16AS_V6"
+	AzureInstanceTypeStandardE16ASV6 AzureCCESSupportedInstanceType = "STANDARD_E16AS_V6"
 )
+
+// AzureInstanceTypes returns all the Azure Cloud Cluster instance types known to the SDK, including the
+// unspecified value. An instance type can be in the list without being offered
+// by RSC for any CDM version yet.
+func AzureInstanceTypes() []AzureCCESSupportedInstanceType {
+	return []AzureCCESSupportedInstanceType{
+		AzureInstanceTypeUnspecified,
+		AzureInstanceTypeStandardDS5V2,
+		AzureInstanceTypeStandardD16SV5,
+		AzureInstanceTypeStandardD8SV5,
+		AzureInstanceTypeStandardD32SV5,
+		AzureInstanceTypeStandardE16SV5,
+		AzureInstanceTypeStandardD8ASV5,
+		AzureInstanceTypeStandardD16ASV5,
+		AzureInstanceTypeStandardD32ASV5,
+		AzureInstanceTypeStandardE16ASV5,
+		AzureInstanceTypeStandardD8SV6,
+		AzureInstanceTypeStandardD16SV6,
+		AzureInstanceTypeStandardE16SV6,
+		AzureInstanceTypeStandardD8ASV6,
+		AzureInstanceTypeStandardD16ASV6,
+		AzureInstanceTypeStandardE16ASV6,
+	}
+}
 
 // AzureCDMVersionTag represents a tag for a CDM version.
 type AzureCDMVersionTag struct {
@@ -62,13 +92,18 @@ type AzureCDMVersions struct {
 	Version                string                           `json:"version"`
 }
 
-// AllAzureCdmVersions returns all the available CDM versions for the specified cloud account.
+// AllAzureCdmVersions returns all the available CDM versions for the specified
+// cloud account in the specified region. The region is sent as the native Azure
+// location name, since RSC passes the location through to Azure.
 func (a API) AllAzureCdmVersions(ctx context.Context, cloudAccountID uuid.UUID, region azure.Region) ([]AzureCDMVersions, error) {
 	query := azureCcCdmVersionsQuery
+	if region == azure.RegionUnknown {
+		return nil, graphql.RequestError(query, errors.New("unknown region"))
+	}
 	buf, err := a.GQL.Request(ctx, query, struct {
-		CloudAccountID uuid.UUID                    `json:"cloudAccountId"`
-		Location       azure.CloudAccountRegionEnum `json:"location"`
-	}{CloudAccountID: cloudAccountID, Location: region.ToCloudAccountRegionEnum()})
+		CloudAccountID uuid.UUID    `json:"cloudAccountId"`
+		Location       azure.Region `json:"location"`
+	}{CloudAccountID: cloudAccountID, Location: region})
 	if err != nil {
 		return nil, graphql.RequestError(query, err)
 	}

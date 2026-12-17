@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.5.4 - 2026-12-17
+
+- Raise the minimum Go version to `go 1.26.12` in `go.mod` and
+  `assessment/sdkcompat/go.mod`, and upgrade `rubrik-polaris-sdk-for-go`
+  (including the vendored fork in `third_party/rubrik-polaris-sdk-for-go`)
+  from `v1.11.0` to `v1.13.1` while retaining only the minimal
+  `NewClientWithHTTPClient` transport extension.
+- Enforce the 4 MiB HTTP response-size cap uniformly inside `observedTransport`
+  and `request()` across all legacy and bounded endpoints, and set explicit
+  fallback timeouts on standalone `NewServiceAccount` HTTP clients.
+- Migrate the remaining interpolated GraphQL arguments (`slaIds` in
+  `fetchSLAProtectedObjectAssignments` and `workloadId` in
+  `FetchSnapshotsForWorkload`) to GraphQL `$variables`.
+- Replace `strings.ToLower` sort comparators in `fileset.go`, `storage.go`,
+  `snapshot.go`, and `get_cfg.go` with zero-allocation `compareFold` +
+  `slices.SortFunc`/`slices.SortStableFunc`, attach descriptive causes to
+  `ErrBackupMonitoringOptions` failures, and add regression coverage for
+  `compareFold` and legacy oversize responses.
+
 ## v0.5.3 - 2026-12-17
 
 - Prevent `ConvertSLADetailToConfig` from mutating caller-supplied

@@ -4,5 +4,5 @@ github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.11.0 h1:8swudgiiq1lS4ATkzaqYulnq/pK9pR71ddgGDWBJHas=
-github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.11.0/go.mod h1:nl+gw9ezQY9PH1K0ysYQpl7KTYngHL7KKuORKR8mAHo=
+github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.13.1 h1:BR7a64mxAMW88EM/GlowslDl2ga4D0j2Pzs0JrJUUa0=
+github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.13.1/go.mod h1:nl+gw9ezQY9PH1K0ysYQpl7KTYngHL7KKuORKR8mAHo=

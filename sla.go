@@ -2,7 +2,6 @@ package rsc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -358,11 +357,7 @@ func fetchSLAFilesetAssignments(ctx context.Context, client *http.Client, endpoi
 }
 
 func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client, endpoint, slaID string) ([]SLAAssignment, error) {
-	slaIDs, err := json.Marshal([]string{slaID})
-	if err != nil {
-		return nil, fmt.Errorf("marshal RSC SLA ID: %w", err)
-	}
-	query := fmt.Sprintf(`query OpsctlRSCProtectedObjects($after: String) { protectedObjectsConnection(slaIds: %s, first: 100, after: $after) { nodes { id name objectType effectiveSlaFidOpt effectiveSlaOpt isArchived isUnprotected cluster { name } } pageInfo { endCursor hasNextPage } } }`, string(slaIDs))
+	const query = `query OpsctlRSCProtectedObjects($slaIDs: [String!]!, $after: String) { protectedObjectsConnection(slaIds: $slaIDs, first: 100, after: $after) { nodes { id name objectType effectiveSlaFidOpt effectiveSlaOpt isArchived isUnprotected cluster { name } } pageInfo { endCursor hasNextPage } } }`
 	var assignments []SLAAssignment
 	var after *string
 	seenCursors := make(map[string]bool)
@@ -392,7 +387,7 @@ func fetchSLAProtectedObjectAssignments(ctx context.Context, client *http.Client
 				} `json:"protectedObjectsConnection"`
 			} `json:"data"`
 		}
-		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"after": after}, &response, slaRetryAttempts); err != nil {
+		if _, _, err := request(ctx, client, endpoint, query, map[string]any{"slaIDs": []string{slaID}, "after": after}, &response, slaRetryAttempts); err != nil {
 			if IsNotFoundError(err) {
 				logf(ctx, "rsc sla: protected objects unavailable: %v", err)
 				break

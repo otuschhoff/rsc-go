@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -68,8 +68,8 @@ func FetchTargetMappings(ctx context.Context, client *http.Client, endpoint stri
 		}
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return strings.ToLower(results[i].Name) < strings.ToLower(results[j].Name)
+	slices.SortFunc(results, func(a, b TargetMappingInfo) int {
+		return compareFold(a.Name, b.Name)
 	})
 
 	return results, nil

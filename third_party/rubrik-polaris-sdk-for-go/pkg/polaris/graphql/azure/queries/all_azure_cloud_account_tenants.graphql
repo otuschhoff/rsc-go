@@ -1,8 +1,21 @@
-query RubrikPolarisSDKRequest($feature: CloudAccountFeature!, $includeSubscriptionDetails: Boolean!) {
-    result: allAzureCloudAccountTenants(feature: $feature, includeSubscriptionDetails: $includeSubscriptionDetails) {
+query RubrikPolarisSDKRequest(
+    $feature:                    CloudAccountFeature!,
+    $features:                   [CloudAccountFeature!],
+    $includeSubscriptionDetails: Boolean!,
+    $includeResourceGroup:       Boolean = true
+) {
+    result: allAzureCloudAccountTenants(
+        feature:                    $feature,
+        features:                   $features,
+        includeSubscriptionDetails: $includeSubscriptionDetails
+    ) {
         cloudType
         azureCloudAccountTenantRubrikId
         clientId
+        apps {
+            clientId
+            authType
+        }
         appName
         domainName
         entraIdGroupId
@@ -11,12 +24,20 @@ query RubrikPolarisSDKRequest($feature: CloudAccountFeature!, $includeSubscripti
             id
             name
             nativeId
+            app {
+                authType
+            }
+            managementGroup {
+                nativeId
+                name
+                customerManagementGroupId
+            }
             featureDetail {
                 feature
                 permissionsGroups
                 status
                 regions
-                resourceGroup {
+                resourceGroup @include(if: $includeResourceGroup) {
                     name
                     nativeId
                     region

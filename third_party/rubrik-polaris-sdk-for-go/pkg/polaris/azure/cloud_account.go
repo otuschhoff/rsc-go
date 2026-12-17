@@ -60,6 +60,12 @@ type CloudAccount struct {
 	// share the same value.
 	EntraGroupID string
 	Features     []Feature
+	// ManagementGroup is the management group the subscription was onboarded
+	// through, or nil if it was not onboarded through a management group.
+	ManagementGroup *ManagementGroup
+	// AuthType identifies the subscription app's authentication method. It is
+	// empty when RSC does not resolve a backing app for the subscription.
+	AuthType gqlazure.AuthType
 }
 
 // Feature returns the specified feature from the CloudAccount's features.
@@ -98,7 +104,8 @@ func (f Feature) HasRegion(region string) bool {
 func (f Feature) SupportResourceGroup() bool {
 	return !f.Equal(core.FeatureAzureSQLMIProtection) &&
 		!f.Equal(core.FeatureCloudNativeBlobProtection) &&
-		!f.Equal(core.FeatureCloudDiscovery)
+		!f.Equal(core.FeatureCloudDiscovery) &&
+		!f.Equal(core.FeatureCloudNativeUEMKeyManagement)
 }
 
 // SupportUserAssignedManagedIdentity returns true if the feature supports
@@ -621,28 +628,16 @@ func (a API) SetServicePrincipal(ctx context.Context, principal ServicePrincipal
 }
 
 // SupportedFeatures returns the features supported by Azure cloud accounts.
+//
+// Deprecated: use core.AzureSubscriptionAllowlistNames instead.
 func SupportedFeatures() []core.Feature {
-	return []core.Feature{
-		core.FeatureAzurePostgresFlexibleServerProtection,
-		core.FeatureAzureSQLDBProtection,
-		core.FeatureAzureSQLMIProtection,
-		core.FeatureCloudDiscovery,
-		core.FeatureCloudNativeArchival,
-		core.FeatureCloudNativeArchivalEncryption,
-		core.FeatureCloudNativeBlobProtection,
-		core.FeatureCloudNativeProtection,
-		core.FeatureExocompute,
-		core.FeatureServerAndApps,
+	var features []core.Feature
+	for _, name := range core.AzureSubscriptionAllowlistNames() {
+		features = append(features, core.Feature{Name: name})
 	}
-}
 
-var supportedFeatures = func() map[string]struct{} {
-	m := make(map[string]struct{}, len(SupportedFeatures()))
-	for _, f := range SupportedFeatures() {
-		m[f.Name] = struct{}{}
-	}
-	return m
-}()
+	return features
+}
 
 // toSubscriptions returns the unique subscriptions found in the rawTenants
 // slice. This function requires that the tenants include subscription details.
@@ -652,6 +647,7 @@ func toSubscriptions(rawTenants []gqlazure.CloudAccountTenant) []CloudAccount {
 		accounts map[uuid.UUID]*CloudAccount
 	}
 
+	supportedFeatures := core.AzureSubscriptionAllowlistNames()
 	tenantSet := make(map[uuid.UUID]*tenantAccounts)
 	for _, rawTenant := range rawTenants {
 		tenant, ok := tenantSet[rawTenant.ID]
@@ -682,9 +678,20 @@ func toSubscriptions(rawTenants []gqlazure.CloudAccountTenant) []CloudAccount {
 					TenantDomain: rawTenant.DomainName,
 					EntraGroupID: rawTenant.EntraGroupID,
 				}
+				if mg := rawAccount.ManagementGroup; mg != nil {
+					tenant.accounts[rawAccount.ID].ManagementGroup = &ManagementGroup{
+						NativeID:     mg.NativeID,
+						Name:         mg.Name,
+						CustomerID:   mg.CustomerManagementGroupID,
+						IsAuthorized: mg.IsAuthorized,
+					}
+				}
 				account = tenant.accounts[rawAccount.ID]
 			}
-			if _, ok := supportedFeatures[rawAccount.Feature.Feature]; !ok {
+			if rawAccount.App != nil {
+				account.AuthType = rawAccount.App.AuthType
+			}
+			if !slices.Contains(supportedFeatures, rawAccount.Feature.Feature) {
 				continue
 			}
 

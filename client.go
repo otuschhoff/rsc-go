@@ -13,12 +13,16 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/graphql"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/log"
 	"github.com/rubrikinc/rubrik-polaris-sdk-for-go/pkg/polaris/token"
 )
+
+var errResponseTooLarge = errors.New("RSC GraphQL response exceeded 4 MiB")
 
 const (
 	defaultPageSize      = 100
@@ -119,10 +123,14 @@ func NewServiceAccount(credentials Credentials, endpoint string) (*Client, error
 	if err := ValidateEndpoint(account.TokenURL()); err != nil {
 		return nil, fmt.Errorf("invalid RSC token endpoint: %w", err)
 	}
-	tokenClient := &http.Client{CheckRedirect: noRedirect}
+	tokenClient := &http.Client{
+		Timeout:       maxReadDuration,
+		CheckRedirect: noRedirect,
+	}
 	source := token.NewServiceAccountSourceWithLogger(tokenClient, account.TokenURL(),
 		account.ClientID, account.ClientSecret, log.DiscardLogger{})
 	client := &http.Client{
+		Timeout:       maxReadDuration,
 		Transport:     token.NewRoundTripper(http.DefaultTransport, source),
 		CheckRedirect: noRedirect,
 	}
@@ -233,29 +241,9 @@ func logf(ctx context.Context, format string, args ...any) {
 	}
 }
 
-type boundedTransport struct{ next http.RoundTripper }
-
 type boundedBody struct {
 	io.Reader
 	io.Closer
-}
-
-func (transport boundedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	response, err := transport.next.RoundTrip(req)
-	if err == nil && response != nil {
-		response.Body = boundedBody{Reader: io.LimitReader(response.Body, maxResponseBytes+1), Closer: response.Body}
-	}
-	return response, err
-}
-
-func boundedHTTPClient(client *http.Client) *http.Client {
-	bound := *client
-	next := bound.Transport
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	bound.Transport = boundedTransport{next: next}
-	return &bound
 }
 
 func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label string) (*string, bool, error) {
@@ -268,6 +256,48 @@ func advanceCursor(seen map[string]bool, hasNext bool, cursor *string, label str
 	}
 	seen[next] = true
 	return &next, true, nil
+}
+
+// compareFold compares a and b case-insensitively without heap allocations.
+func compareFold(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		var ra, rb rune
+		var sa, sb int
+		if a[0] < utf8.RuneSelf {
+			ra, sa = rune(a[0]), 1
+			if ra >= 'A' && ra <= 'Z' {
+				ra += 'a' - 'A'
+			}
+		} else {
+			ra, sa = utf8.DecodeRuneInString(a)
+			ra = unicode.ToLower(ra)
+		}
+		if b[0] < utf8.RuneSelf {
+			rb, sb = rune(b[0]), 1
+			if rb >= 'A' && rb <= 'Z' {
+				rb += 'a' - 'A'
+			}
+		} else {
+			rb, sb = utf8.DecodeRuneInString(b)
+			rb = unicode.ToLower(rb)
+		}
+		if ra != rb {
+			if ra < rb {
+				return -1
+			}
+			return 1
+		}
+		a = a[sa:]
+		b = b[sb:]
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }
 
 type observedTransport struct {
@@ -288,6 +318,9 @@ func (transport *observedTransport) RoundTrip(req *http.Request) (*http.Response
 	if response != nil {
 		transport.status = response.StatusCode
 		transport.header = response.Header.Clone()
+		if response.Body != nil {
+			response.Body = boundedBody{Reader: io.LimitReader(response.Body, maxResponseBytes+1), Closer: response.Body}
+		}
 	}
 	return response, err
 }
@@ -323,6 +356,9 @@ func request(ctx context.Context, httpClient *http.Client, endpoint, query strin
 			return nil, nil, fmt.Errorf("initialize RSC GraphQL client: %w", err)
 		}
 		body, reqErr := sdk.RequestWithoutRetry(ctx, query, variables)
+		if reqErr == nil && len(body) > maxResponseBytes {
+			return body, observed.header, errResponseTooLarge
+		}
 		if reqErr == nil {
 			if result != nil {
 				if unmarshalErr := json.Unmarshal(body, result); unmarshalErr != nil {

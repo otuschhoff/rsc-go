@@ -355,3 +355,17 @@ func TestShortenTextAndNotFoundEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestCompareFoldAndResponseSizeCap(t *testing.T) {
+	if compareFold("Alpha", "alpha") != 0 || compareFold("alpha", "Beta") >= 0 || compareFold("beta", "Alpha") <= 0 || compareFold("ab", "abc") >= 0 {
+		t.Fatal("compareFold produced unexpected ordering")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"clusterConnection":{"nodes":[]}}}`+strings.Repeat(" ", maxResponseBytes))
+	}))
+	defer server.Close()
+	if _, err := FetchClusterInfosForCluster(t.Context(), server.Client(), server.URL, ""); !errors.Is(err, errResponseTooLarge) {
+		t.Fatalf("oversize legacy response error = %v, want errResponseTooLarge", err)
+	}
+}

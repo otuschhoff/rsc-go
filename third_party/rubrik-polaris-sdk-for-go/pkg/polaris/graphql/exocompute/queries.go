@@ -134,10 +134,15 @@ var allAzureExocomputeConfigsInAccountQuery = `query SdkGolangAllAzureExocompute
                 additionalWhitelistIps
                 aksClusterAccessType
                 aksClusterTier
+                azurePostgresFlexServerPrivateDnsZoneId
+                azurePostgresFlexServerSubnetNativeId
+                azureSqlPrivateDnsZoneId
                 diskEncryptionAtHost
+                diskEncryptionSetId
                 aksCustomPrivateDnsZoneId
                 aksNodeCountBucket
                 aksNodeRgPrefix
+                healthCheckVmNamePrefix
                 privateDnsZoneId
                 enableUserDefinedRouting
                 shouldWhitelistRubrikIps
@@ -371,6 +376,19 @@ var setGcpExocomputeConfigsQuery = `mutation SdkGolangSetGcpExocomputeConfigs(
     })
 }`
 
+// triggerExocomputeHealthCheck GraphQL query
+var triggerExocomputeHealthCheckQuery = `mutation SdkGolangTriggerExocomputeHealthCheck(
+    $cloudVendor:        CloudVendor!,
+    $exocomputeConfigId: UUID!
+) {
+    result: triggerExocomputeHealthCheck(input: {
+        cloudVendor:        $cloudVendor,
+        exocomputeConfigId: $exocomputeConfigId
+    }) {
+        healthCheckJobId
+    }
+}`
+
 // unmapAzureCloudAccountExocomputeSubscription GraphQL query
 var unmapAzureCloudAccountExocomputeSubscriptionQuery = `mutation SdkGolangUnmapAzureCloudAccountExocomputeSubscription($cloudAccountIds: [UUID!]!) {
     result: unmapAzureCloudAccountExocomputeSubscription(input: {
@@ -411,6 +429,18 @@ var validateAzureCloudAccountExocomputeConfigurationsQuery = `query SdkGolangVal
             isAksCustomPrivateDnsZoneInvalid
             isAksCustomPrivateDnsZoneNotLinkedToVnet
             isAksCustomPrivateDnsZonePermissionsGroupNotEnabled
+            isAzurePostgresFlexServerNetworkingIncomplete
+            isAzurePostgresFlexServerPrivateDnsZoneDoesNotExist
+            isAzurePostgresFlexServerPrivateDnsZoneInDifferentSubscription
+            isAzurePostgresFlexServerPrivateDnsZoneInvalid
+            isAzurePostgresFlexServerPrivateDnsZoneNotLinkedToVnet
+            isAzurePostgresFlexServerSubnetNotDelegatedToPostgres
+            isAzurePostgresFlexServerSubnetNotInExocomputeVnet
+            isAzurePostgresFlexServerSubnetTooSmall
+            isAzureSqlPrivateDnsZoneDoesNotExist
+            isAzureSqlPrivateDnsZoneInDifferentSubscription
+            isAzureSqlPrivateDnsZoneInvalid
+            isAzureSqlPrivateDnsZoneNotLinkedToVnet
             isClusterSubnetSizeTooSmall
             isPodAndClusterSubnetSame
             isPodAndClusterVnetDifferent

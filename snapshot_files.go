@@ -58,7 +58,6 @@ func FetchSnapshotFiles(ctx context.Context, client *http.Client, endpoint, snap
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
 	defer cancel()
-	bound := boundedHTTPClient(client)
 	const query = `query RSCSnapshotFiles($snapshotID: UUID!, $path: String!, $first: Int!, $after: String, $searchPrefix: String, $isPrefixSearch: Boolean) {
 		browseSnapshotFileConnection(snapshotFid: $snapshotID, path: $path, first: $first, after: $after, searchPrefix: $searchPrefix, isPrefixSearch: $isPrefixSearch) {
 			nodes { absolutePath displayPath path filename fileMode size lastModified statusMessage }
@@ -76,15 +75,15 @@ func FetchSnapshotFiles(ctx context.Context, client *http.Client, endpoint, snap
 			} `json:"browseSnapshotFileConnection"`
 		} `json:"data"`
 	}
-	body, _, err := request(ctx, bound, endpoint, query, map[string]any{
+	_, _, err := request(ctx, client, endpoint, query, map[string]any{
 		"snapshotID": snapshotID, "path": options.Path, "first": options.First, "after": options.After,
 		"searchPrefix": options.SearchPrefix, "isPrefixSearch": options.IsPrefixSearch,
 	}, &response, 1)
 	if err != nil {
+		if errors.Is(err, errResponseTooLarge) {
+			return SnapshotFilePage{}, errors.New("RSC snapshot file response exceeded 4 MiB")
+		}
 		return SnapshotFilePage{}, err
-	}
-	if len(body) > maxResponseBytes {
-		return SnapshotFilePage{}, errors.New("RSC snapshot file response exceeded 4 MiB")
 	}
 	connection := response.Data.Connection
 	if connection == nil || connection.Nodes == nil || connection.PageInfo == nil || connection.PageInfo.HasNextPage == nil {

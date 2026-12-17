@@ -1,7 +1,6 @@
 # Minimal SDK transport extension
 
-Base: `github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.11.0`, upstream commit
-`2d34d7f2ec1745c7ee4e06a057eb31b4e9ec3744`.
+Base: `github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.13.1`.
 
 The [vendored source](third_party/rubrik-polaris-sdk-for-go) retains the upstream
 module identity, original files and [MIT license](third_party/rubrik-polaris-sdk-for-go/LICENSE).

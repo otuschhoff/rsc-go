@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -50,12 +50,11 @@ func LooksLikeSLAID(value, policyID string) bool {
 }
 
 func SortFilesetsByTarget(rows []SLAAssignment) {
-	sort.SliceStable(rows, func(i, j int) bool {
-		leftHost, rightHost := FilesetTargetHost(rows[i]), FilesetTargetHost(rows[j])
-		if !strings.EqualFold(leftHost, rightHost) {
-			return strings.ToLower(leftHost) < strings.ToLower(rightHost)
+	slices.SortStableFunc(rows, func(a, b SLAAssignment) int {
+		if cmp := compareFold(FilesetTargetHost(a), FilesetTargetHost(b)); cmp != 0 {
+			return cmp
 		}
-		return strings.ToLower(strings.TrimSpace(rows[i].Path)) < strings.ToLower(strings.TrimSpace(rows[j].Path))
+		return compareFold(strings.TrimSpace(a.Path), strings.TrimSpace(b.Path))
 	})
 }
 

@@ -1,9 +1,9 @@
 module github.com/otuschhoff/rsc-go
 
-go 1.26.0
+go 1.26.12
 
 require (
-	github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.11.0
+	github.com/rubrikinc/rubrik-polaris-sdk-for-go v1.13.1
 	gopkg.in/yaml.v3 v3.0.1
 )
 

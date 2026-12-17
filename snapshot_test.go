@@ -848,7 +848,8 @@ func TestFetchRSCSnapshotsGraphQL(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 
 		var req struct {
-			Query string `json:"query"`
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -865,7 +866,7 @@ func TestFetchRSCSnapshotsGraphQL(t *testing.T) {
 				http.Error(w, "isOnDemandSnapshot alias missing", http.StatusBadRequest)
 				return
 			}
-			if !strings.Contains(req.Query, `workloadId: "fileset-child-1"`) {
+			if req.Variables["workloadID"] != "fileset-child-1" {
 				http.Error(w, "unexpected workload ID", http.StatusBadRequest)
 				return
 			}

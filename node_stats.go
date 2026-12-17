@@ -61,7 +61,6 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 	}
 	ctx, cancel := context.WithTimeout(ctx, maxReadDuration)
 	defer cancel()
-	bound := boundedHTTPClient(client)
 	if options.Start.IsZero() != options.End.IsZero() || (!options.Start.IsZero() && !options.Start.Before(options.End)) {
 		return nil, errors.New("RSC node statistics require both start and end, with start before end")
 	}
@@ -112,12 +111,12 @@ func FetchNodeStatsForCluster(ctx context.Context, client *http.Client, endpoint
 			return nil, ErrIncompleteNodeStats
 		}
 		pages++
-		body, _, err := request(ctx, bound, endpoint, query, variables, nil, 1)
+		body, _, err := request(ctx, client, endpoint, query, variables, nil, 1)
 		if err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				return nil, ErrIncompleteNodeStats
+			}
 			return nil, err
-		}
-		if len(body) > maxResponseBytes {
-			return nil, ErrIncompleteNodeStats
 		}
 		var response struct {
 			Data *struct {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -325,8 +326,8 @@ func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo
 					HardwareHealth: n.HardwareHealth,
 				})
 			}
-			sort.Slice(cfg.Nodes, func(i, j int) bool {
-				return strings.ToLower(cfg.Nodes[i].Hostname) < strings.ToLower(cfg.Nodes[j].Hostname)
+			slices.SortFunc(cfg.Nodes, func(a, b ClusterNodeConfig) int {
+				return compareFold(a.Hostname, b.Hostname)
 			})
 			for _, d := range h.Disks {
 				cfg.Disks = append(cfg.Disks, ClusterDiskConfig{
@@ -373,8 +374,8 @@ func BuildClusterConfigs(infos []ClusterInfo, healths []HealthInfo, dfs []DFInfo
 		configs = append(configs, cfg)
 	}
 
-	sort.Slice(configs, func(i, j int) bool {
-		return strings.ToLower(configs[i].Name) < strings.ToLower(configs[j].Name)
+	slices.SortFunc(configs, func(a, b ClusterConfig) int {
+		return compareFold(a.Name, b.Name)
 	})
 	return configs
 }
@@ -458,15 +459,14 @@ func ConvertSLADetailToConfig(detail SLADetail, assignments []SLAAssignment) SLA
 			Volume:            a.Volume,
 		})
 	}
-	sort.Slice(cfg.Assignments, func(i, j int) bool {
-		a, b := cfg.Assignments[i], cfg.Assignments[j]
-		if !strings.EqualFold(a.TargetHost, b.TargetHost) {
-			return strings.ToLower(a.TargetHost) < strings.ToLower(b.TargetHost)
+	slices.SortFunc(cfg.Assignments, func(a, b SLAAssignmentConfig) int {
+		if cmp := compareFold(a.TargetHost, b.TargetHost); cmp != 0 {
+			return cmp
 		}
-		if !strings.EqualFold(a.Path, b.Path) {
-			return strings.ToLower(a.Path) < strings.ToLower(b.Path)
+		if cmp := compareFold(a.Path, b.Path); cmp != 0 {
+			return cmp
 		}
-		return strings.ToLower(a.Instance) < strings.ToLower(b.Instance)
+		return compareFold(a.Instance, b.Instance)
 	})
 
 	return cfg
@@ -572,8 +572,8 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 						EffectiveSLA:  d.EffectiveSLA.Name,
 					})
 				}
-				sort.Slice(t.Instances, func(i, j int) bool {
-					return strings.ToLower(t.Instances[i].Name) < strings.ToLower(t.Instances[j].Name)
+				slices.SortFunc(t.Instances, func(a, b FilesetInstanceConfig) int {
+					return compareFold(a.Name, b.Name)
 				})
 				templates = append(templates, t)
 			}
@@ -589,8 +589,8 @@ func FetchFilesetTemplatesDetailed(ctx context.Context, client *http.Client, end
 		}
 	}
 
-	sort.Slice(templates, func(i, j int) bool {
-		return strings.ToLower(templates[i].Name) < strings.ToLower(templates[j].Name)
+	slices.SortFunc(templates, func(a, b FilesetTemplateConfig) int {
+		return compareFold(a.Name, b.Name)
 	})
 	return templates, nil
 }
@@ -658,15 +658,14 @@ func FetchNASSharesDetailed(ctx context.Context, client *http.Client, endpoint s
 		after = next
 	}
 
-	sort.Slice(shares, func(i, j int) bool {
-		a, b := shares[i], shares[j]
-		if !strings.EqualFold(a.HostAddress, b.HostAddress) {
-			return strings.ToLower(a.HostAddress) < strings.ToLower(b.HostAddress)
+	slices.SortFunc(shares, func(a, b NASShareConfig) int {
+		if cmp := compareFold(a.HostAddress, b.HostAddress); cmp != 0 {
+			return cmp
 		}
-		if !strings.EqualFold(a.ExportPoint, b.ExportPoint) {
-			return strings.ToLower(a.ExportPoint) < strings.ToLower(b.ExportPoint)
+		if cmp := compareFold(a.ExportPoint, b.ExportPoint); cmp != 0 {
+			return cmp
 		}
-		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		return compareFold(a.Name, b.Name)
 	})
 	return shares, nil
 }
@@ -704,7 +703,7 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 		return nil, nil, err
 	}
 
-	var systems []NASSystemConfig
+	systems := make([]NASSystemConfig, 0, len(response.Data.NASSystems.Nodes))
 	for _, sys := range response.Data.NASSystems.Nodes {
 		systems = append(systems, NASSystemConfig{
 			Name:           sys.Name,
@@ -716,11 +715,11 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 			EffectiveSLA:   sys.EffectiveSLA.Name,
 		})
 	}
-	sort.Slice(systems, func(i, j int) bool {
-		return strings.ToLower(systems[i].Name) < strings.ToLower(systems[j].Name)
+	slices.SortFunc(systems, func(a, b NASSystemConfig) int {
+		return compareFold(a.Name, b.Name)
 	})
 
-	var namespaces []NASNamespaceConfig
+	namespaces := make([]NASNamespaceConfig, 0, len(response.Data.NASNamespaces.Nodes))
 	for _, ns := range response.Data.NASNamespaces.Nodes {
 		namespaces = append(namespaces, NASNamespaceConfig{
 			Name:         ns.Name,
@@ -730,8 +729,8 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 			EffectiveSLA: ns.EffectiveSLA.Name,
 		})
 	}
-	sort.Slice(namespaces, func(i, j int) bool {
-		return strings.ToLower(namespaces[i].Name) < strings.ToLower(namespaces[j].Name)
+	slices.SortFunc(namespaces, func(a, b NASNamespaceConfig) int {
+		return compareFold(a.Name, b.Name)
 	})
 
 	return systems, namespaces, nil
