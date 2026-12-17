@@ -329,6 +329,9 @@ func FetchNASSources(ctx context.Context, client *http.Client, endpoint string) 
 }
 
 func EnrichFilesetsNASSources(rows []SLAAssignment, sources []NASSource) []SLAAssignment {
+	if len(rows) == 0 || len(sources) == 0 {
+		return rows
+	}
 	index := make(map[string]NASSourceMatch, len(sources))
 	for _, source := range sources {
 		AddNASSource(index, source)

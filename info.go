@@ -494,6 +494,7 @@ func FilterSLAPoliciesBySourceTypes(policies []SLAPolicy, sourceTypes []string) 
 }
 
 func ShortenText(value string, maximum int) string {
+	const ellipsisLen = 3
 	value = strings.TrimSpace(value)
 	if maximum <= 0 {
 		return ""
@@ -502,10 +503,10 @@ func ShortenText(value string, maximum int) string {
 	if len(runes) <= maximum {
 		return value
 	}
-	if maximum <= 3 {
+	if maximum <= ellipsisLen {
 		return string(runes[:maximum])
 	}
-	return string(runes[:maximum-3]) + "..."
+	return string(runes[:maximum-ellipsisLen]) + "..."
 }
 
 type dfGQLResponse struct {

@@ -227,7 +227,7 @@ func filterByCluster[T any](items []T, clusterOf func(T) string, clusterName str
 // FilterConfigDumpByCluster filters dump elements to those belonging to clusterName or global.
 func FilterConfigDumpByCluster(dump ConfigDump, clusterName string) ConfigDump {
 	clusterName = strings.TrimSpace(clusterName)
-	if clusterName == "" {
+	if clusterName == "" || clusterName == "%" || clusterName == "*" {
 		return dump
 	}
 
@@ -796,12 +796,23 @@ func fetchAllNASNamespaces(ctx context.Context, client *http.Client, endpoint st
 }
 
 func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint string) ([]NASSystemConfig, []NASNamespaceConfig, error) {
-	rawSystems, err := fetchAllNASSystems(ctx, client, endpoint)
-	if err != nil {
-		return nil, nil, err
+	var rawSystems []nasSystemGQLNode
+	var rawNamespaces []nasNamespaceGQLNode
+	tasks := []func(context.Context) error{
+		func(ctx context.Context) error {
+			var err error
+			rawSystems, err = fetchAllNASSystems(ctx, client, endpoint)
+			return err
+		},
+		func(ctx context.Context) error {
+			var err error
+			rawNamespaces, err = fetchAllNASNamespaces(ctx, client, endpoint)
+			return err
+		},
 	}
-	rawNamespaces, err := fetchAllNASNamespaces(ctx, client, endpoint)
-	if err != nil {
+	if _, err := runBoundedWorkers(ctx, tasks, len(tasks), func(ctx context.Context, task func(context.Context) error) ([]struct{}, error) {
+		return nil, task(ctx)
+	}); err != nil {
 		return nil, nil, err
 	}
 
@@ -840,10 +851,11 @@ func FetchNASObjectsDetailed(ctx context.Context, client *http.Client, endpoint 
 
 // SerializeConfigYAML serializes ConfigDump into git-diff friendly YAML format.
 func SerializeConfigYAML(dump ConfigDump) ([]byte, error) {
+	const yamlIndentSpaces = 2
 	dump = StableConfig(dump)
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
+	enc.SetIndent(yamlIndentSpaces)
 	if err := enc.Encode(dump); err != nil {
 		return nil, fmt.Errorf("encode RSC config YAML: %w", err)
 	}

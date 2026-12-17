@@ -833,6 +833,15 @@ func TestFilterRSCSnapshots(t *testing.T) {
 	if len(got) != 1 || got[0].ID != "s2" {
 		t.Fatalf("filter by Storage archiv = %#v", got)
 	}
+
+	mixedHealth := []SnapshotRow{
+		{ID: "healthy", TargetHost: "host-a.example.com", Volume: "data1"},
+		{ID: "broken-host", TargetHost: "unknown", Volume: "data2"},
+	}
+	got = FilterSnapshots(mixedHealth, SnapshotFilters{OnlyBroken: true}, time.Time{}, time.Time{})
+	if len(got) != 1 || got[0].ID != "broken-host" {
+		t.Fatalf("filter by OnlyBroken = %#v, want [broken-host]", got)
+	}
 }
 
 func TestSortRSCSnapshots(t *testing.T) {

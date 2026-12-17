@@ -18,7 +18,9 @@ import (
 )
 
 const (
-	activityMatchWindow = 30 * time.Minute
+	activityMatchWindow        = 30 * time.Minute
+	defaultDiscoveryWorkers    = 4
+	defaultSnapshotConcurrency = 10
 	// Heuristic thresholds separating seconds, milliseconds, and nanoseconds
 	// for untyped numeric timestamps/durations returned by GraphQL.
 	unixMillisThreshold     = 1e11
@@ -257,7 +259,7 @@ func fetchFilesetSnapshotTargetsForRoot(ctx context.Context, client *http.Client
 
 func FetchSnapshots(ctx context.Context, client *http.Client, endpoint string, concurrency int) ([]SnapshotRow, error) {
 	discoveryRoots := []string{FilesetHostRootWindows, FilesetHostRootLinux, FilesetHostRootNAS, "NAS_SHARES"}
-	targets, err := runBoundedWorkers(ctx, discoveryRoots, min(clampConcurrency(concurrency, 4), len(discoveryRoots)), func(ctx context.Context, root string) ([]WorkloadSnapshotTarget, error) {
+	targets, err := runBoundedWorkers(ctx, discoveryRoots, min(clampConcurrency(concurrency, defaultDiscoveryWorkers), len(discoveryRoots)), func(ctx context.Context, root string) ([]WorkloadSnapshotTarget, error) {
 		if root != "NAS_SHARES" {
 			return fetchFilesetSnapshotTargetsForRoot(ctx, client, endpoint, root)
 		}
@@ -515,7 +517,7 @@ func groupWorkloadTargets(targets []WorkloadSnapshotTarget) []workloadTargetGrou
 
 func QueryWorkloadSnapshotsParallel(ctx context.Context, client *http.Client, endpoint string, targets []WorkloadSnapshotTarget, concurrency int) ([]SnapshotRow, error) {
 	groups := groupWorkloadTargets(targets)
-	return runBoundedWorkers(ctx, groups, clampConcurrency(concurrency, 10), func(ctx context.Context, group workloadTargetGroup) ([]SnapshotRow, error) {
+	return runBoundedWorkers(ctx, groups, clampConcurrency(concurrency, defaultSnapshotConcurrency), func(ctx context.Context, group workloadTargetGroup) ([]SnapshotRow, error) {
 		snapshotNodes, err := FetchSnapshotsForWorkload(ctx, client, endpoint, group.workloadID)
 		if err != nil {
 			return nil, err
@@ -1104,6 +1106,9 @@ func parseRelativeTimeframe(lower string, now time.Time) (time.Time, bool) {
 }
 
 func EnrichSnapshotsNASSources(rows []SnapshotRow, sources []NASSource) []SnapshotRow {
+	if len(rows) == 0 || len(sources) == 0 {
+		return rows
+	}
 	index := make(map[string]NASSourceMatch, len(sources))
 	for _, source := range sources {
 		AddNASSource(index, source)
@@ -1134,7 +1139,10 @@ func MatchesSnapshotSearchTerm(row SnapshotRow, term string) bool {
 	if term == "" || term == "*" || term == "%" {
 		return true
 	}
-	pattern := normalizeWildcardFilter(term)
+	return matchesSnapshotSearchPattern(row, normalizeWildcardFilter(term))
+}
+
+func matchesSnapshotSearchPattern(row SnapshotRow, pattern string) bool {
 	fields := [...]string{
 		row.Path,
 		row.Volume,
@@ -1169,20 +1177,27 @@ func MatchesSnapshotSearchTerm(row SnapshotRow, term string) bool {
 }
 
 type compiledSnapshotFilters struct {
-	searchTerm     string
-	slaPattern     string
-	volumePattern  string
-	volumeLower    string
-	svmPattern     string
-	typePatterns   []string
-	pathPattern    string
-	storagePattern string
-	clusterFilter  string
-	since          time.Time
-	till           time.Time
+	searchPattern     string
+	slaPattern        string
+	volumePattern     string
+	volumePathPattern string
+	svmPattern        string
+	typePatterns      []string
+	pathPattern       string
+	storagePattern    string
+	clusterFilter     string
+	since             time.Time
+	till              time.Time
+	onlyBroken        bool
 }
 
 func (f *compiledSnapshotFilters) matchesFields(row SnapshotRow) bool {
+	if f.onlyBroken && !isUnknownSnapshotTarget(row.TargetHost) && !isUnknownSnapshotTarget(row.Volume) {
+		return false
+	}
+	if f.searchPattern != "" && !matchesSnapshotSearchPattern(row, f.searchPattern) {
+		return false
+	}
 	if f.slaPattern != "" && !globMatch(f.slaPattern, row.SLAName) &&
 		!globMatch(f.slaPattern, row.EffectiveSLAName) &&
 		!globMatch(f.slaPattern, row.ConfiguredSLAName) &&
@@ -1191,7 +1206,7 @@ func (f *compiledSnapshotFilters) matchesFields(row SnapshotRow) bool {
 	}
 	if f.volumePattern != "" && !globMatch(f.volumePattern, row.Volume) &&
 		!globMatch(f.volumePattern, path.Base(row.Path)) &&
-		!strings.Contains(strings.ToLower(row.Path), f.volumeLower) {
+		!globMatch(f.volumePathPattern, row.Path) {
 		return false
 	}
 	if f.svmPattern != "" && !globMatch(f.svmPattern, row.SVM) {
@@ -1201,7 +1216,7 @@ func (f *compiledSnapshotFilters) matchesFields(row SnapshotRow) bool {
 }
 
 func (f *compiledSnapshotFilters) matches(row SnapshotRow) bool {
-	if !MatchesSnapshotSearchTerm(row, f.searchTerm) || !f.matchesFields(row) {
+	if !f.matchesFields(row) {
 		return false
 	}
 	if f.pathPattern != "" && !globMatch(f.pathPattern, row.Path) {
@@ -1219,22 +1234,25 @@ func (f *compiledSnapshotFilters) matches(row SnapshotRow) bool {
 	return f.till.IsZero() || !row.Date.After(f.till)
 }
 
-func FilterSnapshots(rows []SnapshotRow, filters SnapshotFilters, since, till time.Time) []SnapshotRow {
+func compileSnapshotFilters(filters SnapshotFilters, since, till time.Time) compiledSnapshotFilters {
 	compiled := compiledSnapshotFilters{
-		searchTerm:   filters.SearchTerm,
 		typePatterns: make([]string, 0, len(filters.Types)),
 		since:        since,
 		till:         till,
+		onlyBroken:   filters.OnlyBroken,
 	}
 	for _, t := range filters.Types {
 		compiled.typePatterns = append(compiled.typePatterns, normalizeWildcardFilter(t))
+	}
+	if term := strings.TrimSpace(filters.SearchTerm); term != "" && term != "*" && term != "%" {
+		compiled.searchPattern = normalizeWildcardFilter(term)
 	}
 	if sla := strings.TrimSpace(filters.SLA); sla != "" {
 		compiled.slaPattern = normalizeWildcardFilter(sla)
 	}
 	if vol := strings.TrimSpace(filters.Volume); vol != "" {
 		compiled.volumePattern = normalizeWildcardFilter(vol)
-		compiled.volumeLower = strings.ToLower(vol)
+		compiled.volumePathPattern = "*" + strings.ReplaceAll(vol, "%", "*") + "*"
 	}
 	if svm := strings.TrimSpace(filters.SVM); svm != "" {
 		compiled.svmPattern = normalizeWildcardFilter(svm)
@@ -1248,7 +1266,11 @@ func FilterSnapshots(rows []SnapshotRow, filters SnapshotFilters, since, till ti
 	if cl := strings.TrimSpace(filters.Cluster); cl != "" && cl != "%" && cl != "*" {
 		compiled.clusterFilter = cl
 	}
+	return compiled
+}
 
+func FilterSnapshots(rows []SnapshotRow, filters SnapshotFilters, since, till time.Time) []SnapshotRow {
+	compiled := compileSnapshotFilters(filters, since, till)
 	result := make([]SnapshotRow, 0, len(rows))
 	for _, row := range rows {
 		if compiled.matches(row) {

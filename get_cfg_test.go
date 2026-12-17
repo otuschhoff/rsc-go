@@ -60,6 +60,13 @@ func TestFilterRSCConfigDumpByCluster(t *testing.T) {
 	if len(filtered.NASShares) != 1 || filtered.NASShares[0].Name != "share1" {
 		t.Fatalf("filtered NAS shares = %+v, want share1", filtered.NASShares)
 	}
+
+	for _, wildcard := range []string{"%", "*"} {
+		all := FilterConfigDumpByCluster(dump, wildcard)
+		if len(all.Clusters) != 2 || len(all.SLAPolicies) != 2 || len(all.Filesets) != 2 || len(all.NASShares) != 2 {
+			t.Fatalf("FilterConfigDumpByCluster(%q) unexpectedly filtered dump: %+v", wildcard, all)
+		}
+	}
 }
 
 func TestConvertSLADetailToConfigDoesNotMutateInput(t *testing.T) {

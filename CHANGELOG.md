@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.7 - 2026-12-17
+
+- Honor `SnapshotFilters.OnlyBroken` inside `FilterSnapshots` and precompile `searchPattern` and `volumePathPattern` once per call to eliminate per-row wildcard and lowercase path allocations.
+- Eliminate per-row `map` and `strings.SplitN` allocations in `NASSourceKeys` using `strings.Cut` and `slices.Contains`, and add empty-input fast paths in `EnrichFilesetsNASSources` and `EnrichSnapshotsNASSources`.
+- Align `FilterConfigDumpByCluster` wildcard handling (`"%"` and `"*"`) with the rest of the package and parallelize `fetchAllNASSystems` and `fetchAllNASNamespaces` in `FetchNASObjectsDetailed` via `runBoundedWorkers`.
+- Name remaining magic constants (`defaultDiscoveryWorkers`, `defaultSnapshotConcurrency`, `yamlIndentSpaces`, `nasKeysPerValue`, `ellipsisLen`).
+
 ## v0.6.6 - 2026-12-17
 
 - Track bytes read in `boundedBody` / `observedTransport` so > 4 MiB responses truncated mid-JSON reliably return `errResponseTooLarge` (and `ErrBackupMonitoringLimit` with accurate byte accounting) instead of a JSON parse error.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -564,21 +565,18 @@ func NASSourceLookupKeys(assignment SLAAssignment) []string {
 }
 
 func NASSourceKeys(values ...string) []string {
-	keys := make([]string, 0, len(values)*2)
-	seen := make(map[string]struct{})
+	const nasKeysPerValue = 2
+	keys := make([]string, 0, len(values)*nasKeysPerValue)
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			continue
 		}
-		for _, candidate := range []string{value, strings.TrimSpace(strings.SplitN(value, ":", 2)[0])} {
+		prefix, _, _ := strings.Cut(value, ":")
+		for _, candidate := range [nasKeysPerValue]string{value, strings.TrimSpace(prefix)} {
 			candidate = strings.ToLower(strings.Trim(strings.TrimSpace(candidate), "/"))
 			candidate = strings.TrimSpace(strings.Trim(candidate, "*"))
-			if candidate == "" {
-				continue
-			}
-			if _, ok := seen[candidate]; !ok {
-				seen[candidate] = struct{}{}
+			if candidate != "" && !slices.Contains(keys, candidate) {
 				keys = append(keys, candidate)
 			}
 		}
